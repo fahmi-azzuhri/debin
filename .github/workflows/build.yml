@@ -29,3 +29,137 @@ jobs:
         with:
           name: debin-deb
           path: src-tauri/target/release/bundle/deb/*.deb
+
+  publish-apt-repository:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: debian-package
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: debin-deb
+          path: packages
+      - name: Install repository tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y apt-utils dpkg-dev gnupg
+      - name: Build and sign APT repository
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+          APT_SIGNING_KEY_PASSPHRASE: ${{ secrets.APT_SIGNING_KEY_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$APT_SIGNING_KEY" ]]; then
+            echo "::error::Add the APT_SIGNING_KEY repository secret before publishing."
+            exit 1
+          fi
+
+          deb_file="$(find packages -maxdepth 1 -type f -name '*.deb' -print -quit)"
+          if [[ -z "$deb_file" ]]; then
+            echo "::error::The build artifact does not contain a Debian package."
+            exit 1
+          fi
+
+          architecture="$(dpkg-deb -f "$deb_file" Architecture)"
+          if [[ "$architecture" != "amd64" ]]; then
+            echo "::error::The APT repository currently publishes amd64 packages only."
+            exit 1
+          fi
+
+          package_version="$(dpkg-deb -f "$deb_file" Version)"
+          tag_version="${GITHUB_REF_NAME#v}"
+          if [[ "$package_version" != "$tag_version" ]]; then
+            echo "::error::Tag version $tag_version does not match package version $package_version."
+            exit 1
+          fi
+
+          site_dir="repo-site"
+          mkdir -p "$site_dir/pool/main/d/debin" \
+            "$site_dir/dists/stable/main/binary-amd64"
+          cp "$deb_file" "$site_dir/pool/main/d/debin/"
+
+          cat > "$RUNNER_TEMP/apt-ftparchive.conf" <<'EOF'
+          APT::FTPArchive::Release {
+            Origin "Debin";
+            Label "Debin";
+            Suite "stable";
+            Codename "stable";
+            Architectures "amd64";
+            Components "main";
+            Description "Debin APT repository";
+          };
+          EOF
+
+          (
+            cd "$site_dir"
+            dpkg-scanpackages --arch amd64 pool /dev/null \
+              > dists/stable/main/binary-amd64/Packages
+            gzip -9 -n -c dists/stable/main/binary-amd64/Packages \
+              > dists/stable/main/binary-amd64/Packages.gz
+            apt-ftparchive -c "$RUNNER_TEMP/apt-ftparchive.conf" \
+              release dists/stable > dists/stable/Release
+          )
+
+          gnupg_home="$RUNNER_TEMP/debin-gnupg"
+          install -d -m 700 "$gnupg_home"
+          printf '%s' "$APT_SIGNING_KEY" \
+            | gpg --batch --homedir "$gnupg_home" --import
+
+          key_id="$(gpg --batch --homedir "$gnupg_home" --with-colons \
+            --list-secret-keys | awk -F: '$1 == "sec" { print $5; exit }')"
+          if [[ -z "$key_id" ]]; then
+            echo "::error::No private signing key was imported."
+            exit 1
+          fi
+
+          fingerprint="$(gpg --batch --homedir "$gnupg_home" --with-colons \
+            --fingerprint "$key_id" | awk -F: '$1 == "fpr" { print $10; exit }')"
+          gpg --batch --homedir "$gnupg_home" --export "$key_id" \
+            > "$site_dir/debin-archive-keyring.gpg"
+          printf '%s\n' "$fingerprint" \
+            > "$site_dir/debin-archive-keyring.fingerprint"
+
+          gpg --batch --yes --homedir "$gnupg_home" \
+            --pinentry-mode loopback \
+            --passphrase "$APT_SIGNING_KEY_PASSPHRASE" \
+            --local-user "$key_id" --clearsign \
+            --output "$site_dir/dists/stable/InRelease" \
+            "$site_dir/dists/stable/Release"
+          gpg --batch --yes --homedir "$gnupg_home" \
+            --pinentry-mode loopback \
+            --passphrase "$APT_SIGNING_KEY_PASSPHRASE" \
+            --local-user "$key_id" --detach-sign \
+            --output "$site_dir/dists/stable/Release.gpg" \
+            "$site_dir/dists/stable/Release"
+
+          site_url="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}"
+          cat > "$site_dir/index.html" <<EOF
+          <!doctype html>
+          <html lang="en">
+            <meta charset="utf-8">
+            <title>Debin APT repository</title>
+            <h1>Debin APT repository</h1>
+            <p>Signing key fingerprint: $fingerprint</p>
+            <p>APT source: deb [arch=amd64 signed-by=/etc/apt/keyrings/debin-archive-keyring.gpg] $site_url stable main</p>
+          </html>
+          EOF
+
+          {
+            echo "Published APT repository: $site_url"
+            echo "Signing key fingerprint: $fingerprint"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: repo-site
+      - name: Deploy APT repository to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
