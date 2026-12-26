@@ -43,6 +43,20 @@ You can also launch Debin from the applications menu or open a package directly:
 debwizard /path/to/package.deb
 ```
 
+## Install from the APT repository
+
+On a fresh `amd64` Debian-based system, run this command in a terminal:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/fahmi-azzuhri/debin/main/scripts/install-debin.sh | bash
+```
+
+The script adds Debin's signing key and APT source, updates the package list,
+and installs Debin. It uses `sudo` for system changes. Review the
+[installer script](./scripts/install-debin.sh) before running it if you prefer.
+The repository currently publishes `amd64` packages. After the first setup,
+update Debin with `sudo apt update && sudo apt install debin`.
+
 ## Build from source
 
 Install Node.js 20+, Rust stable, and the Linux build dependencies:
@@ -63,6 +77,30 @@ npm run tauri -- build --bundles deb
 
 The Debian package is written to
 `src-tauri/target/release/bundle/deb/`.
+
+## Publish the APT repository
+
+GitHub Actions publishes a signed APT repository when a version tag is pushed.
+Before the first release:
+
+1. In **Settings → Pages**, set the deployment source to **GitHub Actions**.
+2. Generate a dedicated GPG signing key locally:
+
+   ```sh
+   gpg --full-generate-key
+   gpg --list-secret-keys --keyid-format long
+   gpg --armor --export-secret-keys <fingerprint> > debin-apt-signing-key.asc
+   ```
+
+3. Add the exported key as the repository Actions secret `APT_SIGNING_KEY` and
+   its passphrase as `APT_SIGNING_KEY_PASSPHRASE`. Keep the key file private;
+   never commit it.
+4. Keep the versions in `package.json`, `src-tauri/Cargo.toml`, and
+   `src-tauri/tauri.conf.json` in sync.
+5. Push a matching version tag, for example `v0.1.0`.
+
+The workflow publishes `amd64` packages to GitHub Pages and signs the APT
+metadata. Never commit the private signing key to the repository.
 
 ## License
 
@@ -104,4 +142,27 @@ dan WebKitGTK 4.1.
 
 Gunakan perintah instalasi dan build di bagian atas. Hasil paket `.deb` berada
 di `src-tauri/target/release/bundle/deb/`.
+
+### Memasang dari APT repository
+
+Untuk pemasangan pertama di komputer `amd64`, jalankan perintah ini di
+Terminal:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/fahmi-azzuhri/debin/main/scripts/install-debin.sh | bash
+```
+
+Script akan menambahkan key dan sumber APT, memperbarui daftar paket, lalu
+memasang Debin. Script menggunakan `sudo` untuk perubahan sistem. Setelah
+pemasangan pertama, pembaruan bisa dilakukan dengan `sudo apt update && sudo
+apt install debin`.
+
+### Publikasi repository
+
+Workflow GitHub Actions menerbitkan repository APT bertanda tangan saat tag
+versi di-push. Aktifkan GitHub Pages dengan sumber **GitHub Actions**, lalu
+buat key GPG khusus dengan `gpg --full-generate-key`. Ekspor private key dengan
+`gpg --armor --export-secret-keys <fingerprint>` dan masukkan hasilnya ke secret
+`APT_SIGNING_KEY`; masukkan passphrase ke `APT_SIGNING_KEY_PASSPHRASE`. Simpan
+file key dengan aman dan jangan commit ke repository.
 
