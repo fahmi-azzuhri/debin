@@ -20,6 +20,10 @@ GUI installer designed to make the process easier to follow.
   on the command line.
 - Review package details, installed version, architecture, and simulated APT
   changes before installation.
+- Select multiple `.deb` packages and review their combined installation impact.
+- Review local install history and copy APT logs for troubleshooting.
+- Reinstall, update, or uninstall already installed packages.
+- Publish signed APT packages for both `amd64` and `arm64`.
 - Follow installation progress and optionally inspect the APT log.
 - Switch the interface between English and Bahasa Indonesia.
 
@@ -40,12 +44,12 @@ sudo apt install ./src-tauri/target/release/bundle/deb/Debin_0.1.0_amd64.deb
 You can also launch Debin from the applications menu or open a package directly:
 
 ```sh
-debwizard /path/to/package.deb
+debin /path/to/package.deb
 ```
 
 ## Install from the APT repository
 
-On a fresh `amd64` Debian-based system, run this command in a terminal:
+On a fresh `amd64` or `arm64` Debian-based system, run this command in a terminal:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/fahmi-azzuhri/debin/main/scripts/install-debin.sh | bash
@@ -54,7 +58,7 @@ curl -fsSL https://raw.githubusercontent.com/fahmi-azzuhri/debin/main/scripts/in
 The script adds Debin's signing key and APT source, updates the package list,
 and installs Debin. It uses `sudo` for system changes. Review the
 [installer script](./scripts/install-debin.sh) before running it if you prefer.
-The repository currently publishes `amd64` packages. After the first setup,
+The repository publishes `amd64` and `arm64` packages. After the first setup,
 update Debin with `sudo apt update && sudo apt install debin`.
 
 ## Build from source
@@ -99,7 +103,7 @@ Before the first release:
    `src-tauri/tauri.conf.json` in sync.
 5. Push a matching version tag, for example `v0.1.0`.
 
-The workflow publishes `amd64` packages to GitHub Pages and signs the APT
+The workflow publishes `amd64` and `arm64` packages to GitHub Pages and signs the APT
 metadata. Never commit the private signing key to the repository.
 
 ## License
@@ -129,6 +133,10 @@ lebih sederhana.
   command line.
 - Periksa detail paket, versi terpasang, arsitektur, dan simulasi perubahan APT
   sebelum pemasangan.
+- Pilih beberapa paket `.deb` sekaligus dan periksa dampak pemasangan gabungan.
+- Lihat riwayat pemasangan lokal dan salin log APT untuk mencari masalah.
+- Pasang ulang, perbarui, atau hapus paket yang sudah terpasang.
+- Publikasi paket APT bertanda tangan untuk `amd64` dan `arm64`.
 - Lihat progres pemasangan dan buka log APT bila diperlukan.
 - Ganti bahasa antarmuka antara Bahasa Indonesia dan English.
 
@@ -145,7 +153,7 @@ di `src-tauri/target/release/bundle/deb/`.
 
 ### Memasang dari APT repository
 
-Untuk pemasangan pertama di komputer `amd64`, jalankan perintah ini di
+Untuk pemasangan pertama di komputer `amd64` atau `arm64`, jalankan perintah ini di
 Terminal:
 
 ```sh

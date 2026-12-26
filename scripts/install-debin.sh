@@ -12,8 +12,9 @@ for command in apt-get dpkg curl; do
   fi
 done
 
-if [[ "$(dpkg --print-architecture)" != "amd64" ]]; then
-  echo "Debin APT packages are currently available for amd64 only." >&2
+architecture="$(dpkg --print-architecture)"
+if [[ "$architecture" != "amd64" && "$architecture" != "arm64" ]]; then
+  echo "Debin APT packages are currently available for amd64 and arm64 only." >&2
   exit 1
 fi
 
@@ -39,8 +40,8 @@ curl --fail --silent --show-error --location \
 as_root install -d -m 0755 /etc/apt/keyrings
 as_root install -m 0644 "$key_file" "$keyring_path"
 
-printf 'deb [arch=amd64 signed-by=%s] %s stable main\n' \
-  "$keyring_path" "$repo_url" \
+printf 'deb [arch=%s signed-by=%s] %s stable main\n' \
+  "$architecture" "$keyring_path" "$repo_url" \
   | as_root tee "$source_path" >/dev/null
 
 as_root apt-get update

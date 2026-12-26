@@ -6,7 +6,15 @@ on:
 
 jobs:
   debian-package:
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: amd64
+            runner: ubuntu-22.04
+          - architecture: arm64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
     container: debian:12
     steps:
       - uses: actions/checkout@v4
@@ -27,7 +35,7 @@ jobs:
         run: npm run tauri -- build --bundles deb
       - uses: actions/upload-artifact@v4
         with:
-          name: debin-deb
+          name: debin-deb-${{ matrix.architecture }}
           path: src-tauri/target/release/bundle/deb/*.deb
 
   publish-apt-repository:
@@ -44,7 +52,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: debin-deb
+          pattern: debin-deb-*
+          merge-multiple: true
           path: packages
       - name: Install repository tools
         run: |
@@ -62,29 +71,35 @@ jobs:
             exit 1
           fi
 
-          deb_file="$(find packages -maxdepth 1 -type f -name '*.deb' -print -quit)"
-          if [[ -z "$deb_file" ]]; then
+          deb_files="$(find packages -maxdepth 1 -type f -name '*.deb' -print)"
+          if [[ -z "$deb_files" ]]; then
             echo "::error::The build artifact does not contain a Debian package."
             exit 1
           fi
 
-          architecture="$(dpkg-deb -f "$deb_file" Architecture)"
-          if [[ "$architecture" != "amd64" ]]; then
-            echo "::error::The APT repository currently publishes amd64 packages only."
-            exit 1
-          fi
-
-          package_version="$(dpkg-deb -f "$deb_file" Version)"
           tag_version="${GITHUB_REF_NAME#v}"
-          if [[ "$package_version" != "$tag_version" ]]; then
-            echo "::error::Tag version $tag_version does not match package version $package_version."
+          site_dir="repo-site"
+          mkdir -p "$site_dir/pool/main/d/debin"
+          architectures=()
+          while IFS= read -r deb_file; do
+            [[ -z "$deb_file" ]] && continue
+            architecture="$(dpkg-deb -f "$deb_file" Architecture)"
+            if [[ "$architecture" != "amd64" && "$architecture" != "arm64" ]]; then
+              echo "::error::Unsupported package architecture: $architecture."
+              exit 1
+            fi
+            package_version="$(dpkg-deb -f "$deb_file" Version)"
+            if [[ "$package_version" != "$tag_version" ]]; then
+              echo "::error::Tag version $tag_version does not match package version $package_version."
+              exit 1
+            fi
+            cp "$deb_file" "$site_dir/pool/main/d/debin/"
+            architectures+=("$architecture")
+          done <<< "$deb_files"
+          if [[ "${#architectures[@]}" -eq 0 ]]; then
+            echo "::error::No supported Debian packages were found."
             exit 1
           fi
-
-          site_dir="repo-site"
-          mkdir -p "$site_dir/pool/main/d/debin" \
-            "$site_dir/dists/stable/main/binary-amd64"
-          cp "$deb_file" "$site_dir/pool/main/d/debin/"
 
           cat > "$RUNNER_TEMP/apt-ftparchive.conf" <<'EOF'
           APT::FTPArchive::Release {
@@ -92,7 +107,7 @@ jobs:
             Label "Debin";
             Suite "stable";
             Codename "stable";
-            Architectures "amd64";
+            Architectures "amd64 arm64";
             Components "main";
             Description "Debin APT repository";
           };
@@ -100,10 +115,15 @@ jobs:
 
           (
             cd "$site_dir"
+            mkdir -p dists/stable/main/binary-amd64 dists/stable/main/binary-arm64
             dpkg-scanpackages --arch amd64 pool /dev/null \
               > dists/stable/main/binary-amd64/Packages
             gzip -9 -n -c dists/stable/main/binary-amd64/Packages \
               > dists/stable/main/binary-amd64/Packages.gz
+            dpkg-scanpackages --arch arm64 pool /dev/null \
+              > dists/stable/main/binary-arm64/Packages
+            gzip -9 -n -c dists/stable/main/binary-arm64/Packages \
+              > dists/stable/main/binary-arm64/Packages.gz
             apt-ftparchive -c "$RUNNER_TEMP/apt-ftparchive.conf" \
               release dists/stable > dists/stable/Release
           )
@@ -148,7 +168,7 @@ jobs:
             <title>Debin APT repository</title>
             <h1>Debin APT repository</h1>
             <p>Signing key fingerprint: $fingerprint</p>
-            <p>APT source: deb [arch=amd64 signed-by=/etc/apt/keyrings/debin-archive-keyring.gpg] $site_url stable main</p>
+            <p>APT source: deb [signed-by=/etc/apt/keyrings/debin-archive-keyring.gpg] $site_url stable main</p>
           </html>
           EOF
 

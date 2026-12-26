@@ -31,6 +31,7 @@ interface DebMetadata {
   description: string;
   file_size_bytes: number;
   installed_version: string | null;
+  version_status: "newer" | "same" | "older" | null;
 }
 
 interface SimulatedPackage {
@@ -66,6 +67,14 @@ interface InstallLog {
   progress?: number | null;
 }
 
+interface InstallHistoryEntry {
+  package: string;
+  version: string;
+  success: boolean;
+  operation: Operation;
+  timestamp: string;
+}
+
 const UiContext = createContext<{ language: Language; t: Copy }>({
   language: "en",
   t: copy.en,
@@ -77,7 +86,8 @@ function App() {
   const [step, setStep] = useState<Step>(1);
   const [startup, setStartup] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
+  const [packages, setPackages] = useState<DebMetadata[]>([]);
   const [metadata, setMetadata] = useState<DebMetadata | null>(null);
   const [simulation, setSimulation] = useState<SimulationResult | null>(null);
   const [error, setError] = useState("");
@@ -87,39 +97,48 @@ function App() {
   const [result, setResult] = useState<InstallResult | null>(null);
   const [operation, setOperation] = useState<Operation>("install");
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const [history, setHistory] = useState<InstallHistoryEntry[]>(loadHistory);
+  const [showHistory, setShowHistory] = useState(false);
 
   useEffect(() => {
     document.documentElement.lang = language;
   }, [language]);
 
-  const loadDeb = useCallback(async (path: string) => {
+  const loadDebs = useCallback(async (paths: string[]) => {
+    const debPaths = paths.filter((path) => path.toLowerCase().endsWith(".deb"));
+    if (debPaths.length === 0) {
+      setError(t.chooseDebFile);
+      return;
+    }
     setBusy(true);
     setError("");
     setMetadata(null);
-    setSelectedPath(path);
+    setPackages([]);
+    setSelectedPaths(debPaths);
     setSimulation(null);
     setResult(null);
     setLogs([]);
 
     try {
-      const details = await invoke<DebMetadata>("inspect_deb", { path });
-      setMetadata(details);
+      const details = await invoke<DebMetadata[]>("inspect_debs", { paths: debPaths });
+      setPackages(details);
+      setMetadata(details[0] ?? null);
       setStep(1);
     } catch (cause) {
-      setSelectedPath(null);
+      setSelectedPaths([]);
       setError(errorMessage(cause));
     } finally {
       setBusy(false);
     }
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     let mounted = true;
 
-    void invoke<string | null>("get_cli_deb_path")
-      .then((path) => {
-        if (mounted && path) {
-          void loadDeb(path);
+    void invoke<string[]>("get_cli_deb_paths")
+      .then((paths) => {
+        if (mounted && paths.length > 0) {
+          void loadDebs(paths);
         }
       })
       .catch((cause: unknown) => {
@@ -135,9 +154,9 @@ function App() {
 
     let unlistenDrop: (() => void) | undefined;
     void listen<{ paths: string[] }>("tauri://drag-drop", (event) => {
-      const debPath = event.payload.paths.find((path) => path.toLowerCase().endsWith(".deb"));
-      if (debPath) {
-        void loadDeb(debPath);
+      const debPaths = event.payload.paths.filter((path) => path.toLowerCase().endsWith(".deb"));
+      if (debPaths.length > 0) {
+        void loadDebs(debPaths);
       }
     })
       .then((unlisten) => {
@@ -157,18 +176,19 @@ function App() {
       mounted = false;
       unlistenDrop?.();
     };
-  }, [loadDeb]);
+  }, [loadDebs]);
 
   async function chooseDeb() {
     setError("");
     try {
       const choice = await open({
-        multiple: false,
+        multiple: true,
         filters: [{ name: t.debFileType, extensions: ["deb"] }],
       });
-      const path = Array.isArray(choice) ? choice[0] : choice;
-      if (path) {
-        await loadDeb(path);
+      if (Array.isArray(choice) && choice.length > 0) {
+        await loadDebs(choice);
+      } else if (typeof choice === "string") {
+        await loadDebs([choice]);
       }
     } catch (cause) {
       setError(errorMessage(cause));
@@ -176,7 +196,11 @@ function App() {
   }
 
   async function checkDependencies() {
-    if (!selectedPath || !metadata?.arch_compatible) return;
+    if (
+      selectedPaths.length === 0 ||
+      !metadata?.arch_compatible ||
+      packages.some((item) => !item.arch_compatible)
+    ) return;
 
     setStep(2);
     setBusy(true);
@@ -184,7 +208,7 @@ function App() {
     setSimulation(null);
     try {
       const check = await invoke<SimulationResult>("simulate_install", {
-        path: selectedPath,
+        paths: selectedPaths,
       });
       setSimulation(check);
     } catch (cause) {
@@ -195,7 +219,7 @@ function App() {
   }
 
   async function runPackageAction(action: Operation) {
-    if (!metadata || (action === "install" && !selectedPath)) return;
+    if (!metadata || (action === "install" && selectedPaths.length === 0)) return;
 
     setOperation(action);
     setConfirmRemove(false);
@@ -218,11 +242,20 @@ function App() {
 
       const installResult =
         action === "install"
-          ? await invoke<InstallResult>("install_deb", { path: selectedPath })
+          ? await invoke<InstallResult>("install_deb", { paths: selectedPaths })
           : await invoke<InstallResult>("uninstall_package", {
               packageName: metadata.package,
             });
       setResult(installResult);
+      const historyEntry: InstallHistoryEntry = {
+        package: packages.map((item) => item.package).join(", "),
+        version: packages.map((item) => item.version).join(", "),
+        success: installResult.success,
+        operation: action,
+        timestamp: new Date().toISOString(),
+      };
+      saveHistory(historyEntry);
+      setHistory((current) => [historyEntry, ...current].slice(0, 20));
       if (installResult.success) {
         setProgress(100);
       }
@@ -242,7 +275,8 @@ function App() {
 
   const chooseAnotherPackage = () => {
     setMetadata(null);
-    setSelectedPath(null);
+    setPackages([]);
+    setSelectedPaths([]);
     setSimulation(null);
     setResult(null);
     setError("");
@@ -274,26 +308,62 @@ function App() {
                 </p>
               </div>
             </div>
-            <div aria-label={t.language} className="flex items-center gap-2 text-xs">
-              <button
-                aria-pressed={language === "en"}
-                className={`language-option ${language === "en" ? "language-option-active" : ""}`}
-                onClick={() => setLanguage("en")}
-                type="button"
-              >
-                EN
-              </button>
-              <span className="text-slate-300 dark:text-slate-600">/</span>
-              <button
-                aria-pressed={language === "id"}
-                className={`language-option ${language === "id" ? "language-option-active" : ""}`}
-                onClick={() => setLanguage("id")}
-                type="button"
-              >
-                ID
-              </button>
+            <div className="flex items-center gap-3">
+              {history.length > 0 && (
+                <button
+                  className="text-xs font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+                  onClick={() => setShowHistory((shown) => !shown)}
+                  type="button"
+                >
+                  {t.history} ({history.length})
+                </button>
+              )}
+              <div aria-label={t.language} className="flex items-center gap-2 text-xs">
+                <button
+                  aria-pressed={language === "en"}
+                  className={`language-option ${language === "en" ? "language-option-active" : ""}`}
+                  onClick={() => setLanguage("en")}
+                  type="button"
+                >
+                  EN
+                </button>
+                <span className="text-slate-300 dark:text-slate-600">/</span>
+                <button
+                  aria-pressed={language === "id"}
+                  className={`language-option ${language === "id" ? "language-option-active" : ""}`}
+                  onClick={() => setLanguage("id")}
+                  type="button"
+                >
+                  ID
+                </button>
+              </div>
             </div>
           </header>
+
+          {showHistory && (
+            <div className="mb-6 border-y border-slate-200 py-4 dark:border-slate-700">
+              <div className="mb-2 flex items-center justify-between">
+                <h2 className="text-sm font-semibold">{t.history}</h2>
+                <button
+                  className="text-xs text-slate-500 hover:underline dark:text-slate-400"
+                  onClick={() => setHistory(clearHistory())}
+                  type="button"
+                >
+                  {t.clearHistory}
+                </button>
+              </div>
+              <ul className="max-h-48 divide-y divide-slate-100 overflow-y-auto dark:divide-slate-800">
+                {history.map((entry) => (
+                  <li className="flex items-center justify-between gap-4 py-2 text-xs" key={entry.timestamp}>
+                    <span className="break-all font-medium">{entry.package}</span>
+                    <span className={entry.success ? "text-emerald-600 dark:text-emerald-400" : "text-rose-600 dark:text-rose-400"}>
+                      {entry.operation === "remove" ? t.historyRemoved : entry.success ? t.historySucceeded : t.historyFailed}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
 
           <section>
             <div className="border-y border-slate-200 py-5 dark:border-slate-700">
@@ -328,6 +398,7 @@ function App() {
               ) : step === 1 ? (
                 <PackageInfo
                   metadata={metadata}
+                  packages={packages}
                   onContinue={() => void checkDependencies()}
                   onRemove={() => setConfirmRemove(true)}
                 />
@@ -478,24 +549,51 @@ function FilePicker({
 
 function PackageInfo({
   metadata,
+  packages,
   onContinue,
   onRemove,
 }: {
   metadata: DebMetadata;
+  packages: DebMetadata[];
   onContinue: () => void;
   onRemove: () => void;
 }) {
   const { language, t } = useContext(UiContext);
   const installed = metadata.installed_version !== null;
+  const compatible = packages.every((item) => item.arch_compatible);
 
   return (
     <div className="space-y-6">
+      {packages.length > 1 && (
+        <div className="border-y border-slate-200 py-4 dark:border-slate-700">
+          <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+            {t.packageCount(packages.length)}
+          </p>
+          <ul className="mt-2 divide-y divide-slate-100 dark:divide-slate-800">
+            {packages.map((item) => (
+              <li className="flex items-center justify-between gap-4 py-2 text-sm" key={item.package}>
+                <span className="break-all font-medium">{item.package}</span>
+                <span className="shrink-0 text-xs text-slate-500 dark:text-slate-400">{item.version}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       <div>
         <div className="flex flex-wrap items-center gap-3">
           <h2 className="break-all text-xl font-semibold">{metadata.package}</h2>
           {installed && (
             <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
               {t.installedVersion(metadata.installed_version ?? "")}
+            </span>
+          )}
+          {metadata.version_status && (
+            <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              {metadata.version_status === "newer"
+                ? t.packageWillUpgrade
+                : metadata.version_status === "older"
+                  ? t.packageWillDowngrade
+                  : t.packageIsSameVersion}
             </span>
           )}
         </div>
@@ -529,7 +627,7 @@ function PackageInfo({
       </div>
 
       <div className="flex flex-col-reverse gap-3 border-t border-slate-200 pt-5 dark:border-slate-700 sm:flex-row sm:items-center sm:justify-between">
-        {installed ? (
+        {installed && packages.length === 1 ? (
           <button className="button-secondary" onClick={onRemove} type="button">
             {t.removePackage}
           </button>
@@ -542,7 +640,7 @@ function PackageInfo({
         )}
         <button
           className="button-primary"
-          disabled={!metadata.arch_compatible}
+          disabled={!compatible}
           onClick={onContinue}
           type="button"
         >
@@ -903,15 +1001,29 @@ function LogPanel({
 
   return (
     <div className="mt-7 text-left">
-      <button
-        aria-expanded={open}
-        className="inline-flex items-center gap-2 text-xs font-semibold text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
-        onClick={onToggle}
-        type="button"
-      >
-        <ChevronIcon className={`h-4 w-4 transition-transform ${open ? "rotate-90" : ""}`} />
-        {open ? t.hideLogs : t.showLogs}
-      </button>
+      <div className="flex items-center gap-4">
+        <button
+          aria-expanded={open}
+          className="inline-flex items-center gap-2 text-xs font-semibold text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+          onClick={onToggle}
+          type="button"
+        >
+          <ChevronIcon className={`h-4 w-4 transition-transform ${open ? "rotate-90" : ""}`} />
+          {open ? t.hideLogs : t.showLogs}
+        </button>
+        {open && logs.length > 0 && (
+          <button
+            className="text-xs font-semibold text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+            onClick={() => {
+              const text = logs.map((entry) => `[${entry.stream}] ${entry.line}`).join("\n");
+              void navigator.clipboard?.writeText(text);
+            }}
+            type="button"
+          >
+            {t.copyLog}
+          </button>
+        )}
+      </div>
       {open && (
         <pre className="mt-3 max-h-64 overflow-auto rounded-xl bg-slate-950 p-4 text-xs leading-5 text-slate-200">
           {logs.length > 0
@@ -1045,6 +1157,35 @@ function formatBytes(bytes: number, language: Language) {
   }
   const locale = language === "en" ? "en-US" : "id-ID";
   return `${new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }).format(size)} ${unit}`;
+}
+
+const HISTORY_KEY = "debin.install-history";
+
+function loadHistory(): InstallHistoryEntry[] {
+  try {
+    const stored = localStorage.getItem(HISTORY_KEY);
+    return stored ? JSON.parse(stored) as InstallHistoryEntry[] : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveHistory(entry: InstallHistoryEntry) {
+  const history = [entry, ...loadHistory()].slice(0, 20);
+  try {
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(history));
+  } catch {
+    // The history feature remains in-memory if storage is unavailable.
+  }
+}
+
+function clearHistory(): InstallHistoryEntry[] {
+  try {
+    localStorage.removeItem(HISTORY_KEY);
+  } catch {
+    // Storage may be unavailable in restricted contexts.
+  }
+  return [];
 }
 
 function errorMessage(cause: unknown) {

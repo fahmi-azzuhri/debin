@@ -22,8 +22,9 @@ pub fn run() -> tauri::Result<()> {
         })
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
-            commands::get_cli_deb_path,
+            commands::get_cli_deb_paths,
             commands::inspect_deb,
+            commands::inspect_debs,
             commands::simulate_install,
             commands::install_deb,
             commands::uninstall_package

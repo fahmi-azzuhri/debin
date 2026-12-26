@@ -20,6 +20,7 @@ export interface Copy {
   chooseTitle: string;
   chooseDescription: string;
   chooseFile: string;
+  chooseDebFile: string;
   debFileType: string;
   dropHint: string;
   chooseAnother: string;
@@ -33,6 +34,9 @@ export interface Copy {
   notProvided: string;
   noDescription: string;
   installedVersion: (version: string) => string;
+  packageWillUpgrade: string;
+  packageWillDowngrade: string;
+  packageIsSameVersion: string;
   packageNotInstalled: string;
   archInstallDisabled: string;
   archMismatch: (packageArch: string, systemArch: string) => string;
@@ -85,12 +89,18 @@ export interface Copy {
   finish: string;
   showLogs: string;
   hideLogs: string;
+  copyLog: string;
   noLogs: string;
   removeConfirmTitle: (packageName: string) => string;
   removeConfirmDescription: string;
   cancel: string;
   dismiss: string;
   unknownError: string;
+  history: string;
+  clearHistory: string;
+  historySucceeded: string;
+  historyFailed: string;
+  historyRemoved: string;
 }
 
 export const copy: Record<Language, Copy> = {
@@ -115,6 +125,7 @@ export const copy: Record<Language, Copy> = {
     chooseDescription:
       "Choose a package to see its details and check what it needs.",
     chooseFile: "Choose .deb file",
+    chooseDebFile: "Choose at least one .deb file.",
     debFileType: "Debian package",
     dropHint: "You can also drop a .deb file here.",
     chooseAnother: "Choose another file",
@@ -128,6 +139,9 @@ export const copy: Record<Language, Copy> = {
     notProvided: "Not provided",
     noDescription: "No description provided.",
     installedVersion: (version) => `Installed · ${version}`,
+    packageWillUpgrade: "Update available",
+    packageWillDowngrade: "Package file is older",
+    packageIsSameVersion: "Same version",
     packageNotInstalled: "This package is not installed.",
     archInstallDisabled: "Installation is disabled for this architecture.",
     archMismatch: (packageArch, systemArch) =>
@@ -183,6 +197,7 @@ export const copy: Record<Language, Copy> = {
     finish: "Finish",
     showLogs: "Show log",
     hideLogs: "Hide log",
+    copyLog: "Copy log",
     noLogs: "No log output yet.",
     removeConfirmTitle: (packageName) => `Uninstall ${packageName}?`,
     removeConfirmDescription:
@@ -190,6 +205,11 @@ export const copy: Record<Language, Copy> = {
     cancel: "Cancel",
     dismiss: "Dismiss",
     unknownError: "Something went wrong. Try again.",
+    history: "History",
+    clearHistory: "Clear history",
+    historySucceeded: "Succeeded",
+    historyFailed: "Failed",
+    historyRemoved: "Removed",
   },
   id: {
     language: "Bahasa",
@@ -212,6 +232,7 @@ export const copy: Record<Language, Copy> = {
     chooseDescription:
       "Pilih paket untuk melihat detail dan memeriksa kebutuhannya.",
     chooseFile: "Pilih file .deb",
+    chooseDebFile: "Pilih setidaknya satu file .deb.",
     debFileType: "Paket Debian",
     dropHint: "Atau seret file .deb ke sini.",
     chooseAnother: "Pilih file lain",
@@ -225,6 +246,9 @@ export const copy: Record<Language, Copy> = {
     notProvided: "Tidak dicantumkan",
     noDescription: "Tidak ada deskripsi.",
     installedVersion: (version) => `Terpasang · ${version}`,
+    packageWillUpgrade: "Versi baru tersedia",
+    packageWillDowngrade: "File paket lebih lama",
+    packageIsSameVersion: "Versi sama",
     packageNotInstalled: "Paket ini belum terpasang.",
     archInstallDisabled: "Pemasangan dinonaktifkan untuk arsitektur ini.",
     archMismatch: (packageArch, systemArch) =>
@@ -280,6 +304,7 @@ export const copy: Record<Language, Copy> = {
     finish: "Selesai",
     showLogs: "Lihat log",
     hideLogs: "Sembunyikan log",
+    copyLog: "Salin log",
     noLogs: "Belum ada log.",
     removeConfirmTitle: (packageName) => `Hapus ${packageName}?`,
     removeConfirmDescription:
@@ -287,6 +312,11 @@ export const copy: Record<Language, Copy> = {
     cancel: "Batal",
     dismiss: "Tutup",
     unknownError: "Terjadi kesalahan. Silakan coba lagi.",
+    history: "Riwayat",
+    clearHistory: "Hapus riwayat",
+    historySucceeded: "Berhasil",
+    historyFailed: "Gagal",
+    historyRemoved: "Dihapus",
   },
 };
 

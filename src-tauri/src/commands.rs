@@ -25,6 +25,15 @@ pub struct DebMetadata {
     pub description: String,
     pub file_size_bytes: u64,
     pub installed_version: Option<String>,
+    pub version_status: Option<PackageVersionStatus>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageVersionStatus {
+    Newer,
+    Same,
+    Older,
 }
 
 #[derive(Debug, Serialize)]
@@ -81,15 +90,42 @@ struct ReadOutput {
 }
 
 #[tauri::command]
-pub fn get_cli_deb_path() -> Option<String> {
+pub fn get_cli_deb_paths() -> Vec<String> {
     std::env::args_os()
         .skip(1)
-        .find(|argument| Path::new(argument).extension() == Some(OsStr::new("deb")))
+        .filter(|argument| Path::new(argument).extension() == Some(OsStr::new("deb")))
         .map(|argument| argument.to_string_lossy().into_owned())
+        .collect()
 }
 
 #[tauri::command]
 pub fn inspect_deb(path: String) -> Result<DebMetadata, String> {
+    inspect_deb_metadata(&path)
+}
+
+#[tauri::command]
+pub fn inspect_debs(paths: Vec<String>) -> Result<Vec<DebMetadata>, String> {
+    if paths.is_empty() {
+        return Err("Pilih setidaknya satu file .deb.".to_owned());
+    }
+
+    let mut packages = std::collections::HashSet::new();
+    paths
+        .iter()
+        .map(|path| {
+            let metadata = inspect_deb_metadata(path)?;
+            if !packages.insert(metadata.package.clone()) {
+                return Err(format!(
+                    "Pilih hanya satu versi untuk paket {}.",
+                    metadata.package
+                ));
+            }
+            Ok(metadata)
+        })
+        .collect()
+}
+
+fn inspect_deb_metadata(path: &str) -> Result<DebMetadata, String> {
     let path = canonical_deb_path(&path)?;
 
     // Validate the archive first, then read individual control fields to preserve descriptions.
@@ -117,6 +153,17 @@ pub fn inspect_deb(path: String) -> Result<DebMetadata, String> {
         )
     });
 
+    let installed_version = installed_version(&package)?;
+    let version_status = installed_version
+        .as_deref()
+        .map(|installed| compare_debian_versions(installed, &version))
+        .transpose()?
+        .map(|ordering| match ordering {
+            Ordering::Less => PackageVersionStatus::Newer,
+            Ordering::Equal => PackageVersionStatus::Same,
+            Ordering::Greater => PackageVersionStatus::Older,
+        });
+
     Ok(DebMetadata {
         package: package.clone(),
         version,
@@ -129,18 +176,21 @@ pub fn inspect_deb(path: String) -> Result<DebMetadata, String> {
         file_size_bytes: fs::metadata(&path)
             .map_err(|error| format!("Ukuran file .deb tidak dapat dibaca: {error}"))?
             .len(),
-        installed_version: installed_version(&package)?,
+        installed_version,
+        version_status,
     })
 }
 
 #[tauri::command]
-pub fn simulate_install(path: String) -> Result<SimulationResult, String> {
-    let path = canonical_deb_path(&path)?;
-    let target_package = deb_control_field(&path, "Package")?;
-    let simulation = command_output(
-        "apt-get",
-        &[OsStr::new("-s"), OsStr::new("install"), path.as_os_str()],
-    )?;
+pub fn simulate_install(paths: Vec<String>) -> Result<SimulationResult, String> {
+    let paths = canonical_deb_paths(&paths)?;
+    let target_packages = paths
+        .iter()
+        .map(|path| deb_control_field(path, "Package"))
+        .collect::<Result<std::collections::HashSet<_>, _>>()?;
+    let mut arguments = vec![OsStr::new("-s"), OsStr::new("install")];
+    arguments.extend(paths.iter().map(|path| path.as_os_str()));
+    let simulation = command_output("apt-get", &arguments)?;
 
     if !simulation.status.success() {
         return Err(friendly_error(&output_text(&simulation), None));
@@ -154,7 +204,8 @@ pub fn simulate_install(path: String) -> Result<SimulationResult, String> {
     let dependencies = changes
         .iter()
         .filter(|change| {
-            change.package != target_package && !matches!(change.action, PackageAction::Remove)
+            !target_packages.contains(&change.package)
+                && !matches!(change.action, PackageAction::Remove)
         })
         .map(|change| SimulatedPackage {
             package: change.package.clone(),
@@ -170,7 +221,7 @@ pub fn simulate_install(path: String) -> Result<SimulationResult, String> {
         estimate_arguments.push(OsStr::new("--allow-downgrades"));
     }
     estimate_arguments.push(OsStr::new("install"));
-    estimate_arguments.push(path.as_os_str());
+    estimate_arguments.extend(paths.iter().map(|path| path.as_os_str()));
     let estimates = command_output("apt-get", &estimate_arguments)?;
     if !estimates.status.success() {
         return Err(friendly_error(&output_text(&estimates), None));
@@ -188,17 +239,24 @@ pub fn simulate_install(path: String) -> Result<SimulationResult, String> {
 }
 
 #[tauri::command]
-pub async fn install_deb(window: tauri::Window, path: String) -> Result<InstallResult, String> {
+pub async fn install_deb(
+    window: tauri::Window,
+    paths: Vec<String>,
+) -> Result<InstallResult, String> {
     run_in_background(move || {
-        let path = canonical_deb_path(&path)?;
-        let package_name = deb_control_field(&path, "Package")?;
-        let reinstall = installed_version(&package_name)?.is_some();
+        let paths = canonical_deb_paths(&paths)?;
+        let reinstall = if paths.len() == 1 {
+            let package_name = deb_control_field(&paths[0], "Package")?;
+            installed_version(&package_name)?.is_some()
+        } else {
+            false
+        };
         let mut arguments = vec![OsStr::new("install")];
         if reinstall {
             arguments.push(OsStr::new("--reinstall"));
         }
         arguments.push(OsStr::new("-y"));
-        arguments.push(path.as_os_str());
+        arguments.extend(paths.iter().map(|path| path.as_os_str()));
 
         run_privileged_apt(window, &arguments, "install")
     })
@@ -319,13 +377,31 @@ fn canonical_deb_path(path: &str) -> Result<PathBuf, String> {
     if input.extension() != Some(OsStr::new("deb")) {
         return Err("Pilih file dengan ekstensi .deb.".to_owned());
     }
-
     let canonical_path = fs::canonicalize(input)
         .map_err(|error| format!("File .deb tidak dapat dibuka: {error}"))?;
     if !canonical_path.is_file() {
         return Err("Path yang dipilih bukan file .deb.".to_owned());
     }
     Ok(canonical_path)
+}
+
+fn canonical_deb_paths(paths: &[String]) -> Result<Vec<PathBuf>, String> {
+    if paths.is_empty() {
+        return Err("Pilih setidaknya satu file .deb.".to_owned());
+    }
+
+    let canonical_paths = paths
+        .iter()
+        .map(|path| canonical_deb_path(path))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut packages = std::collections::HashSet::new();
+    for path in &canonical_paths {
+        let package = deb_control_field(path, "Package")?;
+        if !packages.insert(package.clone()) {
+            return Err(format!("Pilih hanya satu file untuk paket {package}."));
+        }
+    }
+    Ok(canonical_paths)
 }
 
 fn deb_control_field(path: &Path, field: &str) -> Result<String, String> {
