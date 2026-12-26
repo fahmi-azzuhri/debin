@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Debin",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "identifier": "id.debin.installer",
   "mainBinaryName": "debin",
   "build": {
@@ -43,7 +43,8 @@
         "depends": [
           "pkexec | policykit-1",
           "apt",
-          "dpkg"
+          "dpkg",
+          "libglib2.0-bin"
         ],
         "desktopTemplate": "debin.desktop.hbs"
       }

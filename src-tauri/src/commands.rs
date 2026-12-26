@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     cmp::Ordering,
     ffi::OsStr,
@@ -12,6 +12,8 @@ use tauri::Emitter;
 
 const LOCALE: &str = "C";
 const DEBIAN_FRONTEND: &str = "noninteractive";
+const DEBIN_APT_REPOSITORY: &str = "https://fahmi-azzuhri.github.io/debin";
+const DEBIN_RELEASE_NOTES: &str = "https://github.com/fahmi-azzuhri/debin/releases/latest";
 
 #[derive(Debug, Serialize)]
 pub struct DebMetadata {
@@ -24,8 +26,26 @@ pub struct DebMetadata {
     pub maintainer: String,
     pub description: String,
     pub file_size_bytes: u64,
+    pub source_file: String,
+    pub sha256: String,
     pub installed_version: Option<String>,
     pub version_status: Option<PackageVersionStatus>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct InstalledLauncher {
+    pub package: String,
+    pub name: String,
+    pub desktop_file: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DebinUpdateInfo {
+    pub current_version: String,
+    pub candidate_version: Option<String>,
+    pub repository_available: bool,
+    pub installed: bool,
+    pub update_available: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -52,7 +72,7 @@ pub struct SimulationResult {
     pub disk_space_change_bytes: Option<i64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
 pub struct PackageChange {
     pub package: String,
     pub version: Option<String>,
@@ -60,7 +80,7 @@ pub struct PackageChange {
     pub action: PackageAction,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PackageAction {
     Install,
@@ -176,9 +196,339 @@ fn inspect_deb_metadata(path: &str) -> Result<DebMetadata, String> {
         file_size_bytes: fs::metadata(&path)
             .map_err(|error| format!("Ukuran file .deb tidak dapat dibaca: {error}"))?
             .len(),
+        source_file: path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        sha256: sha256_file(&path)?,
         installed_version,
         version_status,
     })
+}
+
+#[tauri::command]
+pub fn get_installed_launchers(
+    package_names: Vec<String>,
+) -> Result<Vec<InstalledLauncher>, String> {
+    if package_names.is_empty() {
+        return Err("Tidak ada paket untuk mencari aplikasi.".to_owned());
+    }
+    installed_launchers_for_packages(&package_names)
+}
+
+#[tauri::command]
+pub fn launch_installed_app(package_name: String, desktop_file: String) -> Result<(), String> {
+    if !is_valid_package_name(&package_name) {
+        return Err("Nama paket tidak valid.".to_owned());
+    }
+    let launchers = installed_launchers_for_packages(&[package_name.clone()])?;
+    if !launchers
+        .iter()
+        .any(|launcher| launcher.desktop_file == desktop_file)
+    {
+        return Err("Launcher aplikasi tidak valid.".to_owned());
+    }
+
+    let output = command_output("gio", &[OsStr::new("launch"), OsStr::new(&desktop_file)])?;
+    if !output.status.success() {
+        return Err(
+            "Aplikasi tidak dapat dibuka. Pastikan aplikasi desktopnya masih terpasang.".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn check_debin_update() -> Result<DebinUpdateInfo, String> {
+    check_debin_update_status()
+}
+
+#[tauri::command]
+pub async fn update_debin(
+    window: tauri::Window,
+    expected_version: String,
+) -> Result<InstallResult, String> {
+    run_in_background(move || {
+        let update = check_debin_update_status()?;
+        if !update.installed {
+            return Err("Debin belum terpasang melalui APT, jadi tidak dapat diperbarui di sini."
+                .to_owned());
+        }
+        if !update.repository_available {
+            return Err("Paket Debin tidak ditemukan di indeks repositori APT. Perbarui daftar paket lalu coba lagi."
+                .to_owned());
+        }
+        if !update.update_available
+            || update.candidate_version.as_deref() != Some(expected_version.as_str())
+        {
+            return Err("Versi Debin yang tersedia berubah. Periksa pembaruan lagi sebelum melanjutkan."
+                .to_owned());
+        }
+
+        let package_version = format!("debin={expected_version}");
+        run_privileged_apt(
+            window,
+            &[
+                OsStr::new("install"),
+                OsStr::new("--only-upgrade"),
+                OsStr::new("--no-remove"),
+                OsStr::new("-y"),
+                OsStr::new(&package_version),
+            ],
+            "update",
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn open_debin_release_notes() -> Result<(), String> {
+    let output = command_output(
+        "gio",
+        &[OsStr::new("open"), OsStr::new(DEBIN_RELEASE_NOTES)],
+    )?;
+    if !output.status.success() {
+        return Err("Catatan rilis Debin tidak dapat dibuka.".to_owned());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn export_diagnostic_report(path: String, report: String) -> Result<(), String> {
+    let path = PathBuf::from(path);
+    if !path.is_absolute() {
+        return Err("Lokasi penyimpanan laporan tidak valid.".to_owned());
+    }
+    if report.len() > 1_000_000 {
+        return Err("Laporan diagnostik terlalu besar untuk disimpan.".to_owned());
+    }
+
+    let release = fs::read_to_string("/etc/os-release")
+        .map_err(|error| format!("Informasi distro tidak dapat dibaca: {error}"))?;
+    let distribution = os_release_value(&release, "PRETTY_NAME")
+        .ok_or_else(|| "Nama distro tidak tersedia di /etc/os-release.".to_owned())?;
+    let architecture = run_checked("dpkg", &[OsStr::new("--print-architecture")])?
+        .trim()
+        .to_owned();
+    let kernel = fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map_err(|error| format!("Versi kernel tidak dapat dibaca: {error}"))?
+        .trim()
+        .to_owned();
+    let contents = format!(
+        "Debin diagnostic report\nDistribution: {distribution}\nArchitecture: {architecture}\nKernel: {kernel}\n\n{report}"
+    );
+    let contents = redact_diagnostic_paths(&contents, &std::env::var("HOME").unwrap_or_default());
+    fs::write(path, contents)
+        .map_err(|error| format!("Laporan diagnostik tidak dapat disimpan: {error}"))
+}
+
+fn check_debin_update_status() -> Result<DebinUpdateInfo, String> {
+    let installed_version = installed_version("debin")?;
+    let current_version = installed_version
+        .clone()
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+    let output = command_output("apt-cache", &[OsStr::new("policy"), OsStr::new("debin")])?;
+    if !output.status.success() {
+        return Err(friendly_error(&output_text(&output), output.status.code()));
+    }
+
+    let candidate_version = parse_debin_repo_candidate(&String::from_utf8_lossy(&output.stdout));
+    let update_available = match (&installed_version, &candidate_version) {
+        (Some(installed), Some(candidate)) => {
+            compare_debian_versions(candidate, installed)? == Ordering::Greater
+        }
+        _ => false,
+    };
+
+    Ok(DebinUpdateInfo {
+        current_version,
+        repository_available: candidate_version.is_some(),
+        installed: installed_version.is_some(),
+        update_available,
+        candidate_version,
+    })
+}
+
+fn parse_debin_repo_candidate(policy: &str) -> Option<String> {
+    let candidate = policy.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("Candidate:")
+            .map(str::trim)
+            .filter(|version| !version.is_empty() && *version != "(none)")
+    })?;
+
+    let mut in_version_table = false;
+    let mut current_version: Option<&str> = None;
+    let mut candidate_is_from_debin_repo = false;
+    for line in policy.lines() {
+        if line.trim() == "Version table:" {
+            in_version_table = true;
+            continue;
+        }
+        if !in_version_table {
+            continue;
+        }
+        if let Some(version) = apt_policy_version(line) {
+            if current_version == Some(candidate) && candidate_is_from_debin_repo {
+                return Some(candidate.to_owned());
+            }
+            current_version = Some(version);
+            candidate_is_from_debin_repo = false;
+        } else if current_version == Some(candidate)
+            && line.split_whitespace().nth(1) == Some(DEBIN_APT_REPOSITORY)
+        {
+            candidate_is_from_debin_repo = true;
+        }
+    }
+
+    (current_version == Some(candidate) && candidate_is_from_debin_repo)
+        .then(|| candidate.to_owned())
+}
+
+fn apt_policy_version(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    let line = line.strip_prefix("***").unwrap_or(line).trim_start();
+    let mut fields = line.split_whitespace();
+    let version = fields.next()?;
+    fields.next()?.parse::<i32>().ok()?;
+    Some(version)
+}
+
+fn installed_launchers_for_packages(
+    package_names: &[String],
+) -> Result<Vec<InstalledLauncher>, String> {
+    let mut launchers = Vec::new();
+    for package_name in package_names {
+        if !is_valid_package_name(package_name) {
+            return Err("Nama paket tidak valid.".to_owned());
+        }
+        let output = command_output(
+            "dpkg-query",
+            &[OsStr::new("-L"), OsStr::new("--"), OsStr::new(package_name)],
+        )?;
+        if !output.status.success() {
+            return Err(friendly_error(&output_text(&output), output.status.code()));
+        }
+
+        for path in String::from_utf8_lossy(&output.stdout).lines() {
+            let desktop_path = Path::new(path);
+            if !is_application_desktop_file(desktop_path) || !desktop_path.is_file() {
+                continue;
+            }
+            let contents = fs::read_to_string(desktop_path)
+                .map_err(|error| format!("Informasi launcher tidak dapat dibaca: {error}"))?;
+            let Some(name) = desktop_entry_name(&contents) else {
+                continue;
+            };
+            launchers.push(InstalledLauncher {
+                package: package_name.clone(),
+                name,
+                desktop_file: path.to_owned(),
+            });
+        }
+    }
+    launchers.sort_by(|left, right| left.desktop_file.cmp(&right.desktop_file));
+    launchers.dedup_by(|left, right| left.desktop_file == right.desktop_file);
+    launchers.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(launchers)
+}
+
+fn is_application_desktop_file(path: &Path) -> bool {
+    path.extension() == Some(OsStr::new("desktop"))
+        && (path.starts_with("/usr/share/applications")
+            || path.starts_with("/usr/local/share/applications"))
+}
+
+fn desktop_entry_name(contents: &str) -> Option<String> {
+    let mut in_desktop_entry = false;
+    let mut is_application = false;
+    let mut hidden = false;
+    let mut name = None;
+    for line in contents.lines() {
+        if line.starts_with('[') && line.ends_with(']') {
+            in_desktop_entry = line == "[Desktop Entry]";
+        } else if in_desktop_entry {
+            if let Some(entry_type) = line.strip_prefix("Type=") {
+                is_application = entry_type == "Application";
+            } else if let Some(value) = line.strip_prefix("NoDisplay=") {
+                hidden |= value == "true";
+            } else if let Some(value) = line.strip_prefix("Hidden=") {
+                hidden |= value == "true";
+            } else if let Some(value) = line.strip_prefix("Name=") {
+                name = Some(
+                    value
+                        .replace("\\s", " ")
+                        .replace("\\n", "\n")
+                        .replace("\\t", "\t")
+                        .replace("\\r", "\r")
+                        .replace("\\\\", "\\"),
+                );
+            }
+        }
+    }
+    if !is_application || hidden {
+        return None;
+    }
+    name.filter(|name| !name.trim().is_empty())
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let output = command_output("sha256sum", &[path.as_os_str()])?;
+    if !output.status.success() {
+        return Err("Checksum SHA-256 file paket tidak dapat dihitung.".to_owned());
+    }
+    parse_sha256sum_output(&String::from_utf8_lossy(&output.stdout))
+        .ok_or_else(|| "Checksum SHA-256 file paket tidak valid.".to_owned())
+}
+
+fn parse_sha256sum_output(output: &str) -> Option<String> {
+    let hash = output.split_whitespace().next()?;
+    if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(hash.to_ascii_lowercase())
+}
+
+fn os_release_value(contents: &str, key: &str) -> Option<String> {
+    contents.lines().find_map(|line| {
+        let value = line.strip_prefix(key)?.strip_prefix('=')?;
+        Some(value.trim_matches('"').to_owned())
+    })
+}
+
+fn redact_diagnostic_paths(report: &str, home: &str) -> String {
+    let report = if home.is_empty() || home == "/" {
+        report.to_owned()
+    } else {
+        report.replace(home, "~")
+    };
+    redact_url_credentials(&report)
+}
+
+fn redact_url_credentials(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while let Some(relative_scheme_end) = text[cursor..].find("://") {
+        let scheme_end = cursor + relative_scheme_end + 3;
+        output.push_str(&text[cursor..scheme_end]);
+        let authority_end = text[scheme_end..]
+            .find(|character: char| {
+                character.is_whitespace() || matches!(character, '/' | '"' | '\'')
+            })
+            .map(|offset| scheme_end + offset)
+            .unwrap_or(text.len());
+        let authority = &text[scheme_end..authority_end];
+        if let Some(at) = authority.rfind('@') {
+            output.push_str("[redacted]@");
+            output.push_str(&authority[at + 1..]);
+        } else {
+            output.push_str(authority);
+        }
+        cursor = authority_end;
+    }
+    output.push_str(&text[cursor..]);
+    output
 }
 
 #[tauri::command]
@@ -242,9 +592,25 @@ pub fn simulate_install(paths: Vec<String>) -> Result<SimulationResult, String> 
 pub async fn install_deb(
     window: tauri::Window,
     paths: Vec<String>,
+    expected_changes: Vec<PackageChange>,
 ) -> Result<InstallResult, String> {
     run_in_background(move || {
         let paths = canonical_deb_paths(&paths)?;
+        let refreshed = simulate_install(
+            paths
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect(),
+        )?;
+        if !package_plans_match(&expected_changes, &refreshed.changes) {
+            return Err(
+                "Rencana APT berubah. Periksa ulang dampak pemasangan sebelum melanjutkan."
+                    .to_owned(),
+            );
+        }
+        let allow_removals = expected_changes
+            .iter()
+            .any(|change| matches!(change.action, PackageAction::Remove));
         let reinstall = if paths.len() == 1 {
             let package_name = deb_control_field(&paths[0], "Package")?;
             installed_version(&package_name)?.is_some()
@@ -254,6 +620,9 @@ pub async fn install_deb(
         let mut arguments = vec![OsStr::new("install")];
         if reinstall {
             arguments.push(OsStr::new("--reinstall"));
+        }
+        if !allow_removals {
+            arguments.push(OsStr::new("--no-remove"));
         }
         arguments.push(OsStr::new("-y"));
         arguments.extend(paths.iter().map(|path| path.as_os_str()));
@@ -347,6 +716,12 @@ fn run_privileged_apt(
             } else {
                 "Paket berhasil dihapus."
             }
+        } else if operation == "update" {
+            if event_error.is_some() {
+                "Pembaruan Debin berhasil, tetapi sebagian log tidak dapat dikirim ke jendela aplikasi."
+            } else {
+                "Debin berhasil diperbarui. Tutup lalu buka kembali aplikasi agar versi baru digunakan."
+            }
         } else if event_error.is_some() {
             "Instalasi berhasil, tetapi sebagian log tidak dapat dikirim ke jendela aplikasi."
         } else {
@@ -364,6 +739,14 @@ fn run_privileged_apt(
         exit_code: status.code(),
         message: friendly_error(&combined_output, status.code()),
     })
+}
+
+fn package_plans_match(expected: &[PackageChange], actual: &[PackageChange]) -> bool {
+    let mut expected = expected.iter().collect::<Vec<_>>();
+    let mut actual = actual.iter().collect::<Vec<_>>();
+    expected.sort_by(|left, right| left.package.cmp(&right.package));
+    actual.sort_by(|left, right| left.package.cmp(&right.package));
+    expected == actual
 }
 
 fn is_valid_package_name(package_name: &str) -> bool {
@@ -659,6 +1042,43 @@ fn friendly_error(output: &str, exit_code: Option<i32>) -> String {
     {
         return "Gagal mengunduh komponen pendukung. Periksa koneksi internet Anda.".to_owned();
     }
+    if normalized.contains("no space left on device")
+        || normalized.contains("not enough free disk space")
+    {
+        return "Ruang penyimpanan tidak cukup untuk menyelesaikan pemasangan. Kosongkan ruang lalu coba lagi."
+            .to_owned();
+    }
+    if normalized.contains("unmet dependencies")
+        || normalized.contains("held broken packages")
+        || normalized.contains("unable to correct problems")
+    {
+        return "Dependensi paket tidak dapat dipenuhi. Perbarui daftar paket dan pastikan repositori distro menyediakan dependensi yang diperlukan."
+            .to_owned();
+    }
+    if normalized.contains("trying to overwrite")
+        || normalized.contains("conflicts with")
+        || normalized.contains("breaks existing package")
+    {
+        return "Paket bertentangan dengan paket lain yang sudah terpasang. Periksa log sebelum mencoba lagi."
+            .to_owned();
+    }
+    if normalized.contains("remove is disabled")
+        || normalized.contains("packages need to be removed")
+    {
+        return "Rencana APT berubah. Periksa ulang dampak pemasangan sebelum melanjutkan."
+            .to_owned();
+    }
+    if normalized.contains("no display name") || normalized.contains("no application is registered")
+    {
+        return "Aplikasi tidak dapat dibuka. Pastikan aplikasi desktopnya masih terpasang."
+            .to_owned();
+    }
+    if normalized.contains("not a debian format archive")
+        || normalized.contains("unexpected end of file")
+    {
+        return "File paket tidak valid atau rusak. Unduh ulang file .deb dari sumber resminya."
+            .to_owned();
+    }
     if normalized.contains("cancelled")
         || normalized.contains("canceled")
         || normalized.contains("was cancelled")
@@ -759,8 +1179,11 @@ fn join_log_reader(
 #[cfg(test)]
 mod tests {
     use super::{
-        friendly_error, is_valid_package_name, normalize_description, parse_apt_download_size,
-        parse_apt_progress, parse_disk_space_change, parse_simulated_change,
+        desktop_entry_name, friendly_error, is_application_desktop_file, is_valid_package_name,
+        normalize_description, os_release_value, package_plans_match, parse_apt_download_size,
+        parse_apt_progress, parse_debin_repo_candidate, parse_disk_space_change,
+        parse_sha256sum_output, parse_simulated_change, redact_diagnostic_paths, PackageAction,
+        PackageChange,
     };
 
     #[test]
@@ -829,6 +1252,139 @@ mod tests {
         assert_eq!(
             friendly_error("No authentication agent found", Some(127)),
             "Agen autentikasi (PolicyKit) tidak ditemukan di sistem ini."
+        );
+        assert_eq!(
+            friendly_error("E: No space left on device", None),
+            "Ruang penyimpanan tidak cukup untuk menyelesaikan pemasangan. Kosongkan ruang lalu coba lagi."
+        );
+        assert_eq!(
+            friendly_error("E: Unmet dependencies. Try 'apt --fix-broken install'.", None),
+            "Dependensi paket tidak dapat dipenuhi. Perbarui daftar paket dan pastikan repositori distro menyediakan dependensi yang diperlukan."
+        );
+        assert_eq!(
+            friendly_error("dpkg: error: trying to overwrite a file", None),
+            "Paket bertentangan dengan paket lain yang sudah terpasang. Periksa log sebelum mencoba lagi."
+        );
+    }
+
+    #[test]
+    fn detects_package_plan_changes_before_installing() {
+        let expected = [PackageChange {
+            package: "libexample".to_owned(),
+            version: Some("2.0".to_owned()),
+            installed_version: Some("1.0".to_owned()),
+            action: PackageAction::Upgrade,
+        }];
+        let same_plan = [PackageChange {
+            package: "libexample".to_owned(),
+            version: Some("2.0".to_owned()),
+            installed_version: Some("1.0".to_owned()),
+            action: PackageAction::Upgrade,
+        }];
+        let changed_plan = [PackageChange {
+            package: "libexample".to_owned(),
+            version: Some("2.1".to_owned()),
+            installed_version: Some("1.0".to_owned()),
+            action: PackageAction::Upgrade,
+        }];
+
+        assert!(package_plans_match(&expected, &same_plan));
+        assert!(!package_plans_match(&expected, &changed_plan));
+        assert!(!package_plans_match(&expected, &[]));
+    }
+
+    #[test]
+    fn parses_sha256sum_output_and_rejects_invalid_hashes() {
+        let hash = "A".repeat(64);
+        assert_eq!(
+            parse_sha256sum_output(&format!("{hash}  package.deb")),
+            Some("a".repeat(64))
+        );
+        assert_eq!(parse_sha256sum_output("not-a-hash  package.deb"), None);
+    }
+
+    #[test]
+    fn finds_desktop_names_only_in_application_entries() {
+        let contents = concat!(
+            "[Desktop Entry]\n",
+            "Type=Application\n",
+            "Name=Example\\sApp\n",
+            "[Desktop Action Open]\n",
+            "Name=Wrong section\n",
+        );
+        assert_eq!(desktop_entry_name(contents).as_deref(), Some("Example App"));
+        assert_eq!(
+            desktop_entry_name("[Desktop Entry]\nType=Link\nName=Web site\n"),
+            None
+        );
+        assert_eq!(
+            desktop_entry_name("[Desktop Entry]\nType=Application\nHidden=true\nName=Hidden\n"),
+            None
+        );
+        assert!(is_application_desktop_file(std::path::Path::new(
+            "/usr/share/applications/example.desktop"
+        )));
+        assert!(!is_application_desktop_file(std::path::Path::new(
+            "/usr/share/doc/example/example.desktop"
+        )));
+    }
+
+    #[test]
+    fn diagnostic_reports_redact_home_paths_and_url_credentials() {
+        let report = redact_diagnostic_paths(
+            "file: /home/alice/Downloads/app.deb\nURL: https://alice:secret@example.invalid/app",
+            "/home/alice",
+        );
+        assert_eq!(
+            report,
+            "file: ~/Downloads/app.deb\nURL: https://[redacted]@example.invalid/app"
+        );
+        assert_eq!(
+            redact_diagnostic_paths("root: /etc/os-release", "/"),
+            "root: /etc/os-release"
+        );
+    }
+
+    #[test]
+    fn reads_distribution_values_from_os_release() {
+        assert_eq!(
+            os_release_value(
+                "NAME=Debian\nPRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\n",
+                "PRETTY_NAME"
+            ),
+            Some("Debian GNU/Linux 13 (trixie)".to_owned())
+        );
+        assert_eq!(os_release_value("NAME=Debian\n", "VERSION_ID"), None);
+    }
+
+    #[test]
+    fn selects_only_the_candidate_from_debins_apt_repository() {
+        let policy = concat!(
+            "debin:\n",
+            "  Installed: 1.0.0\n",
+            "  Candidate: 1.1.0\n",
+            "  Version table:\n",
+            "     1.1.0 500\n",
+            "        500 https://fahmi-azzuhri.github.io/debin stable/main amd64 Packages\n",
+            "     1.0.0 100\n",
+            "        100 /var/lib/dpkg/status\n",
+        );
+        assert_eq!(parse_debin_repo_candidate(policy).as_deref(), Some("1.1.0"));
+
+        let stale_repository = concat!(
+            "debin:\n",
+            "  Installed: 1.0.0\n",
+            "  Candidate: 1.0.0\n",
+            "  Version table:\n",
+            " *** 1.0.0 100\n",
+            "        100 /var/lib/dpkg/status\n",
+            "     0.9.0 500\n",
+            "        500 https://fahmi-azzuhri.github.io/debin stable/main amd64 Packages\n",
+        );
+        assert_eq!(parse_debin_repo_candidate(stale_repository), None);
+        assert_eq!(
+            parse_debin_repo_candidate("debin:\n  Candidate: (none)\n"),
+            None
         );
     }
 

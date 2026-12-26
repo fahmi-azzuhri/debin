@@ -3,13 +3,13 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   copy,
   translateBackendMessage,
@@ -18,7 +18,15 @@ import {
 } from "./i18n";
 
 type Step = 1 | 2 | 3 | 4;
-type Operation = "install" | "remove";
+type Operation = "install" | "remove" | "update";
+
+interface DebinUpdateInfo {
+  current_version: string;
+  candidate_version: string | null;
+  repository_available: boolean;
+  installed: boolean;
+  update_available: boolean;
+}
 
 interface DebMetadata {
   package: string;
@@ -30,8 +38,16 @@ interface DebMetadata {
   maintainer: string;
   description: string;
   file_size_bytes: number;
+  source_file: string;
+  sha256: string;
   installed_version: string | null;
   version_status: "newer" | "same" | "older" | null;
+}
+
+interface InstalledLauncher {
+  package: string;
+  name: string;
+  desktop_file: string;
 }
 
 interface SimulatedPackage {
@@ -73,6 +89,9 @@ interface InstallHistoryEntry {
   success: boolean;
   operation: Operation;
   timestamp: string;
+  message?: string;
+  exit_code?: number | null;
+  logs?: InstallLog[];
 }
 
 const UiContext = createContext<{ language: Language; t: Copy }>({
@@ -91,14 +110,27 @@ function App() {
   const [metadata, setMetadata] = useState<DebMetadata | null>(null);
   const [simulation, setSimulation] = useState<SimulationResult | null>(null);
   const [error, setError] = useState("");
+  const [planNotice, setPlanNotice] = useState("");
   const [logs, setLogs] = useState<InstallLog[]>([]);
   const [showLogs, setShowLogs] = useState(false);
   const [progress, setProgress] = useState(0);
   const [result, setResult] = useState<InstallResult | null>(null);
+  const latestLogsRef = useRef<InstallLog[]>([]);
+  const [launchers, setLaunchers] = useState<InstalledLauncher[]>([]);
+  const [launcherError, setLauncherError] = useState("");
+  const [reportExportBusy, setReportExportBusy] = useState(false);
+  const [reportExportError, setReportExportError] = useState("");
+  const [reportExportSuccess, setReportExportSuccess] = useState(false);
   const [operation, setOperation] = useState<Operation>("install");
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const [confirmPackageRemovals, setConfirmPackageRemovals] = useState(false);
+  const [removalPlanKey, setRemovalPlanKey] = useState<string | null>(null);
   const [history, setHistory] = useState<InstallHistoryEntry[]>(loadHistory);
   const [showHistory, setShowHistory] = useState(false);
+  const [historyDetails, setHistoryDetails] = useState<string | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<DebinUpdateInfo | null>(null);
+  const [updateCheckBusy, setUpdateCheckBusy] = useState(false);
+  const [updateCheckError, setUpdateCheckError] = useState("");
 
   useEffect(() => {
     document.documentElement.lang = language;
@@ -112,6 +144,7 @@ function App() {
     }
     setBusy(true);
     setError("");
+    setPlanNotice("");
     setMetadata(null);
     setPackages([]);
     setSelectedPaths(debPaths);
@@ -205,6 +238,7 @@ function App() {
     setStep(2);
     setBusy(true);
     setError("");
+    setPlanNotice("");
     setSimulation(null);
     try {
       const check = await invoke<SimulationResult>("simulate_install", {
@@ -218,8 +252,93 @@ function App() {
     }
   }
 
-  async function runPackageAction(action: Operation) {
-    if (!metadata || (action === "install" && selectedPaths.length === 0)) return;
+  async function requestInstall(approvedRemovalPlan: string | null = null) {
+    if (selectedPaths.length === 0 || !simulation) return;
+
+    if (step === 4) setStep(2);
+    setBusy(true);
+    setError("");
+    setPlanNotice("");
+    let proceed = false;
+    let expectedChanges: PackageChange[] = [];
+    try {
+      const refreshed = await invoke<SimulationResult>("simulate_install", {
+        paths: selectedPaths,
+      });
+      const previousKey = simulationPlanKey(simulation);
+      const refreshedKey = simulationPlanKey(refreshed);
+
+      if (previousKey !== refreshedKey) {
+        setSimulation(refreshed);
+        setConfirmPackageRemovals(false);
+        setRemovalPlanKey(null);
+        setPlanNotice(t.planChangedReview);
+        return;
+      }
+      if (refreshed.has_downgrades) {
+        setSimulation(refreshed);
+        setPlanNotice(t.downgradeBlocked);
+        return;
+      }
+
+      const removals = refreshed.changes.filter((change) => change.action === "remove");
+      if (
+        removals.length > 0 &&
+        (approvedRemovalPlan === null || approvedRemovalPlan !== refreshedKey)
+      ) {
+        setSimulation(refreshed);
+        setRemovalPlanKey(refreshedKey);
+        setConfirmPackageRemovals(true);
+        return;
+      }
+
+      setConfirmPackageRemovals(false);
+      setRemovalPlanKey(null);
+      expectedChanges = refreshed.changes;
+      proceed = true;
+    } catch (cause) {
+      setError(errorMessage(cause));
+      if (approvedRemovalPlan !== null) {
+        setConfirmPackageRemovals(false);
+        setRemovalPlanKey(null);
+      }
+    } finally {
+      setBusy(false);
+    }
+    if (proceed) await runPackageAction("install", expectedChanges);
+  }
+
+  async function checkDebinUpdates() {
+    setUpdateCheckBusy(true);
+    setUpdateCheckError("");
+    try {
+      setUpdateInfo(await invoke<DebinUpdateInfo>("check_debin_update"));
+    } catch (cause) {
+      setUpdateInfo(null);
+      setUpdateCheckError(errorMessage(cause));
+    } finally {
+      setUpdateCheckBusy(false);
+    }
+  }
+
+  async function openReleaseNotes() {
+    setUpdateCheckError("");
+    try {
+      await invoke("open_debin_release_notes");
+    } catch (cause) {
+      setUpdateCheckError(errorMessage(cause));
+    }
+  }
+
+  async function runPackageAction(
+    action: Operation,
+    expectedChanges: PackageChange[] = [],
+    expectedUpdateVersion?: string,
+  ) {
+    const packageToRemove = metadata;
+    if (action === "install" && (!metadata || selectedPaths.length === 0)) return;
+    if (action === "remove" && !packageToRemove) return;
+    if (action === "update" && !expectedUpdateVersion) return;
 
     setOperation(action);
     setConfirmRemove(false);
@@ -227,6 +346,11 @@ function App() {
     setBusy(true);
     setProgress(5);
     setResult(null);
+    latestLogsRef.current = [];
+    setLaunchers([]);
+    setLauncherError("");
+    setReportExportError("");
+    setReportExportSuccess(false);
     setError("");
     setLogs([]);
     setShowLogs(false);
@@ -235,24 +359,65 @@ function App() {
     try {
       unlisten = await listen<InstallLog>("install-log", (event) => {
         const entry = event.payload;
-        setLogs((current) => [...current.slice(-599), entry]);
+        latestLogsRef.current = [...latestLogsRef.current.slice(-599), entry];
+        setLogs(latestLogsRef.current);
         const nextProgress = progressFromLog(entry);
         setProgress((current) => Math.max(current, nextProgress));
       });
 
-      const installResult =
-        action === "install"
-          ? await invoke<InstallResult>("install_deb", { paths: selectedPaths })
-          : await invoke<InstallResult>("uninstall_package", {
-              packageName: metadata.package,
-            });
+      let installResult: InstallResult;
+      if (action === "install") {
+        installResult = await invoke<InstallResult>("install_deb", {
+          paths: selectedPaths,
+          expectedChanges,
+        });
+      } else if (action === "remove") {
+        if (!packageToRemove) throw new Error(t.unknownError);
+        installResult = await invoke<InstallResult>("uninstall_package", {
+          packageName: packageToRemove.package,
+        });
+      } else {
+        if (!expectedUpdateVersion) throw new Error(t.unknownError);
+        installResult = await invoke<InstallResult>("update_debin", {
+          expectedVersion: expectedUpdateVersion,
+        });
+      }
       setResult(installResult);
+      if (action === "update" && installResult.success && expectedUpdateVersion) {
+        setUpdateInfo({
+          current_version: expectedUpdateVersion,
+          candidate_version: expectedUpdateVersion,
+          repository_available: true,
+          installed: true,
+          update_available: false,
+        });
+      }
+      if (action === "install" && installResult.success) {
+        try {
+          setLaunchers(
+            await invoke<InstalledLauncher[]>("get_installed_launchers", {
+              packageNames: packages.map((item) => item.package),
+            }),
+          );
+        } catch (cause) {
+          setLauncherError(errorMessage(cause));
+        }
+      }
       const historyEntry: InstallHistoryEntry = {
-        package: packages.map((item) => item.package).join(", "),
-        version: packages.map((item) => item.version).join(", "),
+        package:
+          action === "update"
+            ? "debin"
+            : packages.map((item) => item.package).join(", "),
+        version:
+          action === "update"
+            ? `${updateInfo?.current_version ?? "?"} → ${expectedUpdateVersion}`
+            : packages.map((item) => item.version).join(", "),
         success: installResult.success,
         operation: action,
         timestamp: new Date().toISOString(),
+        message: installResult.message,
+        exit_code: installResult.exit_code,
+        logs: historyLogSnapshot(latestLogsRef.current),
       };
       saveHistory(historyEntry);
       setHistory((current) => [historyEntry, ...current].slice(0, 20));
@@ -261,11 +426,30 @@ function App() {
       }
       setStep(4);
     } catch (cause) {
+      const message = errorMessage(cause);
       setResult({
         success: false,
         exit_code: null,
-        message: errorMessage(cause),
+        message,
       });
+      const historyEntry: InstallHistoryEntry = {
+        package:
+          action === "update"
+            ? "debin"
+            : packages.map((item) => item.package).join(", "),
+        version:
+          action === "update"
+            ? `${updateInfo?.current_version ?? "?"} → ${expectedUpdateVersion}`
+            : packages.map((item) => item.version).join(", "),
+        success: false,
+        operation: action,
+        timestamp: new Date().toISOString(),
+        message,
+        exit_code: null,
+        logs: historyLogSnapshot(latestLogsRef.current),
+      };
+      saveHistory(historyEntry);
+      setHistory((current) => [historyEntry, ...current].slice(0, 20));
       setStep(4);
     } finally {
       unlisten?.();
@@ -279,16 +463,97 @@ function App() {
     setSelectedPaths([]);
     setSimulation(null);
     setResult(null);
+    setLaunchers([]);
+    setLauncherError("");
+    setReportExportError("");
+    setReportExportSuccess(false);
     setError("");
     setStep(1);
     void chooseDeb();
   };
 
   const finish = () => {
-    void getCurrentWindow()
-      .close()
-      .catch((cause: unknown) => setError(errorMessage(cause)));
+    setMetadata(null);
+    setPackages([]);
+    setSelectedPaths([]);
+    setSimulation(null);
+    setResult(null);
+    setError("");
+    setPlanNotice("");
+    setLaunchers([]);
+    setLauncherError("");
+    setReportExportError("");
+    setReportExportSuccess(false);
+    setLogs([]);
+    setShowLogs(false);
+    latestLogsRef.current = [];
+    setProgress(0);
+    setOperation("install");
+    setConfirmRemove(false);
+    setConfirmPackageRemovals(false);
+    setRemovalPlanKey(null);
+    setStep(1);
   };
+
+  async function launchInstalledApp(launcher: InstalledLauncher) {
+    setLauncherError("");
+    try {
+      await invoke("launch_installed_app", {
+        packageName: launcher.package,
+        desktopFile: launcher.desktop_file,
+      });
+    } catch (cause) {
+      setLauncherError(errorMessage(cause));
+    }
+  }
+
+  async function exportDiagnosticReport() {
+    setReportExportError("");
+    setReportExportSuccess(false);
+    setReportExportBusy(true);
+    try {
+      const path = await save({
+        defaultPath: "debin-diagnostic-report.txt",
+        filters: [{ name: "Text report", extensions: ["txt"] }],
+      });
+      if (!path) return;
+
+      const report = JSON.stringify(
+        {
+          app: "Debin 1.1.0",
+          generated_at: new Date().toISOString(),
+          language,
+          operation,
+          result: result
+            ? {
+                success: result.success,
+                exit_code: result.exit_code,
+                message: result.message,
+              }
+            : null,
+          packages: packages.map((item) => ({
+            package: item.package,
+            version: item.version,
+            architecture: item.architecture,
+            source_file: item.source_file,
+            sha256: item.sha256,
+          })),
+          logs: logs.slice(-200).map((entry) => ({
+            stream: entry.stream,
+            line: entry.line.slice(0, 2_000),
+          })),
+        },
+        null,
+        2,
+      );
+      await invoke("export_diagnostic_report", { path, report });
+      setReportExportSuccess(true);
+    } catch (cause) {
+      setReportExportError(errorMessage(cause));
+    } finally {
+      setReportExportBusy(false);
+    }
+  }
 
   return (
     <UiContext.Provider value={{ language, t }}>
@@ -308,9 +573,26 @@ function App() {
                 </p>
               </div>
             </div>
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center justify-end gap-3">
+              <button
+                aria-busy={updateCheckBusy}
+                className="text-xs font-medium text-slate-500 hover:text-slate-800 disabled:opacity-50 dark:text-slate-400 dark:hover:text-slate-200"
+                disabled={busy || startup || updateCheckBusy}
+                onClick={() => void checkDebinUpdates()}
+                type="button"
+              >
+                {updateCheckBusy ? t.checkingUpdates : t.checkUpdates}
+              </button>
+              <button
+                className="text-xs font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+                onClick={() => void openReleaseNotes()}
+                type="button"
+              >
+                {t.releaseNotes}
+              </button>
               {history.length > 0 && (
                 <button
+                  aria-expanded={showHistory}
                   className="text-xs font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
                   onClick={() => setShowHistory((shown) => !shown)}
                   type="button"
@@ -340,25 +622,120 @@ function App() {
             </div>
           </header>
 
+          {updateCheckError && (
+            <Alert className="mb-5">
+              {translateBackendMessage(updateCheckError, language)}
+            </Alert>
+          )}
+          {updateInfo && step !== 3 && (
+            <div
+              aria-live="polite"
+              className="mb-5 flex flex-col gap-3 border-y border-slate-200 py-4 dark:border-slate-700 sm:flex-row sm:items-center sm:justify-between"
+              role="status"
+            >
+              <div>
+                <p className="text-sm font-medium">
+                  {!updateInfo.installed
+                    ? t.updateNotInstalled
+                    : !updateInfo.repository_available
+                      ? t.updateRepositoryUnavailable
+                      : updateInfo.update_available
+                        ? t.updateAvailable(
+                            updateInfo.current_version,
+                            updateInfo.candidate_version ?? "",
+                          )
+                        : t.updateUpToDate(updateInfo.current_version)}
+                </p>
+                {updateInfo.repository_available && (
+                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    {t.updateListFreshness}
+                  </p>
+                )}
+              </div>
+              {updateInfo.update_available && updateInfo.candidate_version && (
+                <button
+                  className="button-primary shrink-0"
+                  disabled={busy}
+                  onClick={() =>
+                    void runPackageAction(
+                      "update",
+                      [],
+                      updateInfo.candidate_version ?? undefined,
+                    )
+                  }
+                  type="button"
+                >
+                  {t.updateApplication}
+                </button>
+              )}
+            </div>
+          )}
+
           {showHistory && (
             <div className="mb-6 border-y border-slate-200 py-4 dark:border-slate-700">
               <div className="mb-2 flex items-center justify-between">
                 <h2 className="text-sm font-semibold">{t.history}</h2>
                 <button
                   className="text-xs text-slate-500 hover:underline dark:text-slate-400"
-                  onClick={() => setHistory(clearHistory())}
+                  onClick={() => {
+                    setHistory(clearHistory());
+                    setHistoryDetails(null);
+                  }}
                   type="button"
                 >
                   {t.clearHistory}
                 </button>
               </div>
-              <ul className="max-h-48 divide-y divide-slate-100 overflow-y-auto dark:divide-slate-800">
-                {history.map((entry) => (
-                  <li className="flex items-center justify-between gap-4 py-2 text-xs" key={entry.timestamp}>
-                    <span className="break-all font-medium">{entry.package}</span>
-                    <span className={entry.success ? "text-emerald-600 dark:text-emerald-400" : "text-rose-600 dark:text-rose-400"}>
-                      {entry.operation === "remove" ? t.historyRemoved : entry.success ? t.historySucceeded : t.historyFailed}
-                    </span>
+              <ul className="max-h-[32rem] divide-y divide-slate-100 overflow-y-auto dark:divide-slate-800">
+                {history.map((entry, index) => (
+                  <li className="py-2 text-xs" key={`${entry.timestamp}-${entry.package}-${index}`}>
+                    <div className="flex items-start justify-between gap-4">
+                      <div className="min-w-0">
+                        <p className="break-all font-medium">{entry.package}</p>
+                        <p className="mt-1 text-slate-500 dark:text-slate-400">
+                          {entry.version} · {formatHistoryDate(entry.timestamp, language)}
+                        </p>
+                      </div>
+                      <span className={entry.success ? "shrink-0 text-emerald-600 dark:text-emerald-400" : "shrink-0 text-rose-600 dark:text-rose-400"}>
+                        {entry.operation === "remove"
+                          ? t.historyRemoved
+                          : entry.operation === "update"
+                            ? t.historyUpdated
+                            : entry.success
+                              ? t.historySucceeded
+                              : t.historyFailed}
+                      </span>
+                    </div>
+                    <button
+                      aria-expanded={historyDetails === entry.timestamp}
+                      className="mt-2 text-xs font-medium text-slate-500 underline hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+                      onClick={() =>
+                        setHistoryDetails((current) =>
+                          current === entry.timestamp ? null : entry.timestamp,
+                        )
+                      }
+                      type="button"
+                    >
+                      {historyDetails === entry.timestamp ? t.hideHistoryDetails : t.historyDetails}
+                    </button>
+                    {historyDetails === entry.timestamp && (
+                      <div className="mt-2 border-l-2 border-slate-200 pl-3 dark:border-slate-700">
+                        <p className="break-words text-slate-600 dark:text-slate-300">
+                          {translateBackendMessage(
+                            entry.message ?? t.unknownError,
+                            language,
+                          )}
+                          {entry.exit_code !== null && entry.exit_code !== undefined
+                            ? ` (${t.exitCode(entry.exit_code)})`
+                            : ""}
+                        </p>
+                        <LogPanel
+                          logs={entry.logs ?? []}
+                          open
+                          onToggle={() => setHistoryDetails(null)}
+                        />
+                      </div>
+                    )}
                   </li>
                 ))}
               </ul>
@@ -406,6 +783,7 @@ function App() {
                 <DependencyCheck
                   busy={busy}
                   error={error}
+                  notice={planNotice}
                   metadata={metadata}
                   simulation={simulation}
                   onBack={() => {
@@ -413,7 +791,7 @@ function App() {
                     setStep(1);
                   }}
                   onRetry={() => void checkDependencies()}
-                  onInstall={() => void runPackageAction("install")}
+                  onInstall={() => void requestInstall()}
                 />
               ) : step === 3 ? (
                 <Installing
@@ -425,16 +803,39 @@ function App() {
                 />
               ) : (
                 <Finished
+                  exportBusy={reportExportBusy}
+                  exportError={reportExportError}
+                  exportSuccess={reportExportSuccess}
+                  launchError={launcherError}
+                  launchers={launchers}
                   logs={logs}
                   operation={operation}
                   result={result}
                   showLogs={showLogs}
+                  onExport={() => void exportDiagnosticReport()}
+                  onLaunch={(launcher) => void launchInstalledApp(launcher)}
                   onBack={() => {
                     setError("");
-                    setStep(operation === "remove" ? 1 : 2);
+                    setStep(operation === "install" ? 2 : 1);
                   }}
                   onClose={finish}
-                  onRetry={() => void runPackageAction(operation)}
+                  onRetry={() => {
+                    if (operation === "install") {
+                      void requestInstall();
+                    } else if (operation === "update") {
+                      if (updateInfo?.candidate_version) {
+                        void runPackageAction(
+                          "update",
+                          [],
+                          updateInfo.candidate_version,
+                        );
+                      } else {
+                        void checkDebinUpdates();
+                      }
+                    } else {
+                      void runPackageAction("remove");
+                    }
+                  }}
                   onToggleLogs={() => setShowLogs((shown) => !shown)}
                 />
               )}
@@ -443,43 +844,165 @@ function App() {
         </div>
 
         {confirmRemove && metadata && (
-          <div
-            className="fixed inset-0 z-20 flex items-center justify-center bg-slate-950/50 p-4"
-            role="presentation"
+          <AccessibleDialog
+            onDismiss={() => setConfirmRemove(false)}
+            titleId="remove-title"
           >
-            <div
-              aria-labelledby="remove-title"
-              aria-modal="true"
-              className="w-full max-w-md border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-700 dark:bg-slate-900"
-              role="dialog"
-            >
-              <h2 className="text-lg font-semibold" id="remove-title">
-                {t.removeConfirmTitle(metadata.package)}
-              </h2>
-              <p className="mt-2 text-sm leading-6 text-slate-600 dark:text-slate-300">
-                {t.removeConfirmDescription}
-              </p>
-              <div className="mt-6 flex justify-end gap-3">
-                <button
-                  className="button-secondary"
-                  onClick={() => setConfirmRemove(false)}
-                  type="button"
-                >
-                  {t.cancel}
-                </button>
-                <button
-                  className="button-danger"
-                  onClick={() => void runPackageAction("remove")}
-                  type="button"
-                >
-                  {t.removePackage}
-                </button>
-              </div>
+            <h2 className="text-lg font-semibold" id="remove-title">
+              {t.removeConfirmTitle(metadata.package)}
+            </h2>
+            <p className="mt-2 text-sm leading-6 text-slate-600 dark:text-slate-300">
+              {t.removeConfirmDescription}
+            </p>
+            <div className="mt-6 flex justify-end gap-3">
+              <button
+                className="button-secondary"
+                data-dialog-initial
+                onClick={() => setConfirmRemove(false)}
+                type="button"
+              >
+                {t.cancel}
+              </button>
+              <button
+                className="button-danger"
+                onClick={() => void runPackageAction("remove")}
+                type="button"
+              >
+                {t.removePackage}
+              </button>
             </div>
-          </div>
+          </AccessibleDialog>
+        )}
+
+        {confirmPackageRemovals && simulation && removalPlanKey && (
+          <AccessibleDialog
+            onDismiss={() => {
+              if (busy) return;
+              setConfirmPackageRemovals(false);
+              setRemovalPlanKey(null);
+            }}
+            titleId="apt-removal-title"
+          >
+            <h2 className="text-lg font-semibold" id="apt-removal-title">
+              {t.removalImpactTitle}
+            </h2>
+            <p className="mt-2 text-sm leading-6 text-slate-600 dark:text-slate-300">
+              {t.removalImpactDescription(
+                simulation.changes.filter((change) => change.action === "remove").length,
+              )}
+            </p>
+            <ul className="mt-4 max-h-48 divide-y divide-slate-100 overflow-y-auto border-y border-slate-200 dark:divide-slate-800 dark:border-slate-700">
+              {simulation.changes
+                .filter((change) => change.action === "remove")
+                .map((change) => (
+                  <li className="break-all py-2 text-sm font-medium" key={change.package}>
+                    {change.package}
+                    {change.version && (
+                      <span className="ml-2 text-xs font-normal text-slate-500 dark:text-slate-400">
+                        {change.version}
+                      </span>
+                    )}
+                  </li>
+                ))}
+            </ul>
+            <div className="mt-6 flex justify-end gap-3">
+              <button
+                className="button-secondary"
+                data-dialog-initial
+                disabled={busy}
+                onClick={() => {
+                  setConfirmPackageRemovals(false);
+                  setRemovalPlanKey(null);
+                }}
+                type="button"
+              >
+                {t.cancel}
+              </button>
+              <button
+                className="button-danger"
+                disabled={busy}
+                onClick={() => void requestInstall(removalPlanKey)}
+                type="button"
+              >
+                {t.installNow}
+              </button>
+            </div>
+          </AccessibleDialog>
         )}
       </main>
     </UiContext.Provider>
+  );
+}
+
+function AccessibleDialog({
+  children,
+  onDismiss,
+  titleId,
+}: {
+  children: ReactNode;
+  onDismiss: () => void;
+  titleId: string;
+}) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const onDismissRef = useRef(onDismiss);
+  onDismissRef.current = onDismiss;
+
+  useEffect(() => {
+    const previouslyFocused = document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
+    const dialog = dialogRef.current;
+    dialog?.querySelector<HTMLElement>("[data-dialog-initial]")?.focus();
+
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onDismissRef.current();
+        return;
+      }
+      if (event.key !== "Tab" || !dialog) return;
+
+      const focusable = Array.from(
+        dialog.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      );
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (!first || !last) return;
+      if (!dialog.contains(document.activeElement)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+        return;
+      }
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+      if (previouslyFocused?.isConnected) previouslyFocused.focus();
+    };
+  }, []);
+
+  return (
+    <div className="fixed inset-0 z-20 flex items-center justify-center bg-slate-950/50 p-4">
+      <div
+        aria-labelledby={titleId}
+        aria-modal="true"
+        className="w-full max-w-md border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+        ref={dialogRef}
+        role="dialog"
+      >
+        {children}
+      </div>
+    </div>
   );
 }
 
@@ -498,7 +1021,7 @@ function StepIndicator({ current }: { current: Step }) {
         <span className="font-semibold tracking-wide text-slate-500 dark:text-slate-400">
           {t.stepOf(current)}
         </span>
-        <span className="font-medium text-slate-700 dark:text-slate-200">
+        <span aria-current="step" className="font-medium text-slate-700 dark:text-slate-200">
           {labels[current - 1]}
         </span>
       </div>
@@ -617,6 +1140,25 @@ function PackageInfo({
         <InfoCard label={t.systemArchitecture} value={metadata.system_arch} />
       </dl>
 
+      <div className="border-y border-slate-200 py-4 dark:border-slate-700">
+        <h3 className="text-sm font-semibold">{t.packageProvenance}</h3>
+        <ul className="mt-2 space-y-3">
+          {packages.map((item) => (
+            <li className="text-xs" key={item.package}>
+              <p className="break-all text-slate-600 dark:text-slate-300">
+                {t.sourceFile}: {item.source_file}
+              </p>
+              <p className="mt-1 break-all font-mono text-slate-500 dark:text-slate-400">
+                {t.sha256}: {item.sha256}
+              </p>
+            </li>
+          ))}
+        </ul>
+        <p className="mt-3 text-xs leading-5 text-amber-800 dark:text-amber-300">
+          {t.localPackageTrustNotice}
+        </p>
+      </div>
+
       <div className="border-t border-slate-200 pt-4 dark:border-slate-700">
         <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
           {t.description}
@@ -655,6 +1197,7 @@ function PackageInfo({
 function DependencyCheck({
   busy,
   error,
+  notice,
   metadata,
   simulation,
   onBack,
@@ -663,6 +1206,7 @@ function DependencyCheck({
 }: {
   busy: boolean;
   error: string;
+  notice: string;
   metadata: DebMetadata;
   simulation: SimulationResult | null;
   onBack: () => void;
@@ -676,6 +1220,8 @@ function DependencyCheck({
       <p className="max-w-xl text-sm leading-6 text-slate-600 dark:text-slate-400">
         {t.dependencyIntro(metadata.package)}
       </p>
+
+      {notice && <Alert>{notice}</Alert>}
 
       {busy ? (
         <div className="flex items-center gap-3 border-y border-slate-200 py-6 dark:border-slate-700">
@@ -830,6 +1376,24 @@ function countChanges(changes: PackageChange[], action: PackageChange["action"])
   return changes.filter((change) => change.action === action).length;
 }
 
+function simulationPlanKey(simulation: SimulationResult) {
+  const changes = simulation.changes
+    .map((change) => ({
+      package: change.package,
+      action: change.action,
+      version: change.version,
+      installed_version: change.installed_version,
+    }))
+    .sort((left, right) => left.package.localeCompare(right.package));
+
+  return JSON.stringify({
+    changes,
+    has_downgrades: simulation.has_downgrades,
+    download_size_bytes: simulation.download_size_bytes,
+    disk_space_change_bytes: simulation.disk_space_change_bytes,
+  });
+}
+
 function packageActionLabel(action: PackageChange["action"], t: Copy) {
   switch (action) {
     case "install":
@@ -862,7 +1426,9 @@ function Installing({
   const message =
     operation === "remove"
       ? t.removeDescription
-      : t.installDescription;
+      : operation === "update"
+        ? t.updateDescription
+        : t.installDescription;
 
   return (
     <div className="max-w-2xl py-2">
@@ -870,7 +1436,11 @@ function Installing({
         <Spinner className="h-5 w-5 text-brand-600 dark:text-blue-400" />
         <div>
           <h2 className="font-semibold">
-            {operation === "remove" ? t.removing : t.installing}
+            {operation === "remove"
+              ? t.removing
+              : operation === "update"
+                ? t.updating
+                : t.installing}
           </h2>
           <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
             {message}
@@ -900,6 +1470,9 @@ function Installing({
             style={{ width: `${progress}%` }}
           />
         </div>
+        <p aria-live="polite" className="sr-only" role="status">
+          {progressLabel(progress, t)} {progress}%
+        </p>
       </div>
 
       <LogPanel logs={logs} open={showLogs} onToggle={onToggleLogs} />
@@ -911,19 +1484,33 @@ function Installing({
 }
 
 function Finished({
+  exportBusy,
+  exportError,
+  exportSuccess,
+  launchError,
+  launchers,
   logs,
   operation,
   result,
   showLogs,
+  onExport,
+  onLaunch,
   onBack,
   onClose,
   onRetry,
   onToggleLogs,
 }: {
+  exportBusy: boolean;
+  exportError: string;
+  exportSuccess: boolean;
+  launchError: string;
+  launchers: InstalledLauncher[];
   logs: InstallLog[];
   operation: Operation;
   result: InstallResult | null;
   showLogs: boolean;
+  onExport: () => void;
+  onLaunch: (launcher: InstalledLauncher) => void;
   onBack: () => void;
   onClose: () => void;
   onRetry: () => void;
@@ -945,10 +1532,14 @@ function Finished({
             {success
               ? operation === "remove"
                 ? t.successRemove
-                : t.successInstall
+                : operation === "update"
+                  ? t.successUpdate
+                  : t.successInstall
               : operation === "remove"
                 ? t.failedRemove
-                : t.failedInstall}
+                : operation === "update"
+                  ? t.failedUpdate
+                  : t.failedInstall}
         </h2>
           <p
             className={`mt-2 text-sm leading-6 ${
@@ -965,8 +1556,41 @@ function Finished({
         </div>
       </div>
 
+      {success && operation === "install" && launchers.length > 0 && (
+        <div className="mt-6 border-y border-slate-200 py-4 dark:border-slate-700">
+          <h3 className="text-sm font-semibold">{t.installedApps}</h3>
+          <div className="mt-3 flex flex-wrap gap-2">
+            {launchers.map((launcher) => (
+              <button
+                className="button-secondary"
+                key={launcher.desktop_file}
+                onClick={() => onLaunch(launcher)}
+                type="button"
+              >
+                {t.launchApp(launcher.name)}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+      {launchError && (
+        <Alert className="mt-4">
+          {translateBackendMessage(launchError, language)}
+        </Alert>
+      )}
+
       <LogPanel logs={logs} open={showLogs} onToggle={onToggleLogs} />
-      <div className="mt-7 flex flex-col-reverse gap-3 sm:flex-row">
+      {exportError && (
+        <Alert className="mt-4">
+          {translateBackendMessage(exportError, language)}
+        </Alert>
+      )}
+      {exportSuccess && (
+        <p aria-live="polite" className="mt-4 text-sm text-emerald-700 dark:text-emerald-300" role="status">
+          {t.reportSaved}
+        </p>
+      )}
+      <div className="mt-7 flex flex-wrap items-center gap-3">
         {success ? (
           <button className="button-primary" onClick={onClose} type="button">
             {t.finish}
@@ -983,6 +1607,14 @@ function Finished({
             </button>
           </>
         )}
+        <button
+          className="button-secondary"
+          disabled={exportBusy}
+          onClick={onExport}
+          type="button"
+        >
+          {exportBusy ? t.exportingReport : t.exportDiagnosticReport}
+        </button>
       </div>
     </div>
   );
@@ -1107,7 +1739,10 @@ function stepTitle(
 ) {
   if (step === 1) return choosingPackage ? t.choosePackage : t.reviewPackage;
   if (step === 2) return t.reviewDependencies;
-  if (step === 3) return operation === "remove" ? t.removing : t.installing;
+  if (step === 3) {
+    if (operation === "remove") return t.removing;
+    return operation === "update" ? t.updating : t.installing;
+  }
   if (result?.success) return t.done;
   return t.needsAttention;
 }
@@ -1157,6 +1792,22 @@ function formatBytes(bytes: number, language: Language) {
   }
   const locale = language === "en" ? "en-US" : "id-ID";
   return `${new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }).format(size)} ${unit}`;
+}
+
+function formatHistoryDate(timestamp: string, language: Language) {
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return timestamp;
+  return new Intl.DateTimeFormat(language === "en" ? "en-US" : "id-ID", {
+    dateStyle: "medium",
+    timeStyle: "short",
+  }).format(date);
+}
+
+function historyLogSnapshot(logs: InstallLog[]) {
+  return logs.slice(-80).map((entry) => ({
+    ...entry,
+    line: entry.line.slice(0, 500),
+  }));
 }
 
 const HISTORY_KEY = "debin.install-history";
