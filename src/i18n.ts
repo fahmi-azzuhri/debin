@@ -47,6 +47,24 @@ export interface Copy {
   additionalPackages: string;
   aptPlan: string;
   packageCount: (count: number) => string;
+  installImpact: string;
+  packagesToInstall: string;
+  packagesToUpgrade: string;
+  packagesToDowngrade: string;
+  packagesToReinstall: string;
+  packagesToRemove: string;
+  downloadEstimate: string;
+  diskSpaceChange: string;
+  estimateUnavailable: string;
+  spaceWillBeUsed: (size: string) => string;
+  spaceWillBeFreed: (size: string) => string;
+  noPackageChanges: string;
+  actionInstall: string;
+  actionUpgrade: string;
+  actionDowngrade: string;
+  actionReinstall: string;
+  actionRemove: string;
+  downgradeBlocked: string;
   availableVersion: string;
   noneToInstall: string;
   retry: string;
@@ -126,6 +144,25 @@ export const copy: Record<Language, Copy> = {
     additionalPackages: "Additional packages",
     aptPlan: "APT plans to install",
     packageCount: (count) => `${count} ${count === 1 ? "package" : "packages"}`,
+    installImpact: "Installation impact",
+    packagesToInstall: "Packages to install",
+    packagesToUpgrade: "Packages to upgrade",
+    packagesToDowngrade: "Packages to downgrade",
+    packagesToReinstall: "Packages to reinstall",
+    packagesToRemove: "Packages to remove",
+    downloadEstimate: "Estimated download",
+    diskSpaceChange: "Disk space change",
+    estimateUnavailable: "Estimate unavailable",
+    spaceWillBeUsed: (size) => `${size} additional space`,
+    spaceWillBeFreed: (size) => `${size} freed`,
+    noPackageChanges: "APT has no package changes planned.",
+    actionInstall: "Install",
+    actionUpgrade: "Upgrade",
+    actionDowngrade: "Downgrade",
+    actionReinstall: "Reinstall",
+    actionRemove: "Remove",
+    downgradeBlocked:
+      "APT requires explicit downgrade approval. Debin does not allow downgrades, so installation is disabled.",
     availableVersion: "Available version",
     noneToInstall: "No additional packages are planned.",
     retry: "Try again",
@@ -204,6 +241,25 @@ export const copy: Record<Language, Copy> = {
     additionalPackages: "Paket tambahan",
     aptPlan: "Rencana pemasangan APT",
     packageCount: (count) => `${count} paket`,
+    installImpact: "Dampak pemasangan",
+    packagesToInstall: "Paket yang dipasang",
+    packagesToUpgrade: "Paket yang diperbarui",
+    packagesToDowngrade: "Paket yang diturunkan versinya",
+    packagesToReinstall: "Paket yang dipasang ulang",
+    packagesToRemove: "Paket yang dihapus",
+    downloadEstimate: "Perkiraan unduhan",
+    diskSpaceChange: "Perubahan ruang penyimpanan",
+    estimateUnavailable: "Perkiraan tidak tersedia",
+    spaceWillBeUsed: (size) => `${size} ruang tambahan`,
+    spaceWillBeFreed: (size) => `${size} ruang dibebaskan`,
+    noPackageChanges: "APT tidak merencanakan perubahan paket.",
+    actionInstall: "Pasang",
+    actionUpgrade: "Perbarui",
+    actionDowngrade: "Turunkan versi",
+    actionReinstall: "Pasang ulang",
+    actionRemove: "Hapus",
+    downgradeBlocked:
+      "APT memerlukan persetujuan khusus untuk menurunkan versi. Debin tidak mengizinkan downgrade, jadi pemasangan dinonaktifkan.",
     availableVersion: "Versi tersedia",
     noneToInstall: "Tidak ada paket tambahan dalam rencana.",
     retry: "Coba lagi",

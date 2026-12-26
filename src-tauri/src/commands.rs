@@ -1,5 +1,6 @@
 use serde::Serialize;
 use std::{
+    cmp::Ordering,
     ffi::OsStr,
     fs,
     io::{self, BufRead, BufReader, Read},
@@ -36,6 +37,28 @@ pub struct SimulatedPackage {
 pub struct SimulationResult {
     pub dependencies: Vec<SimulatedPackage>,
     pub dependencies_satisfied: bool,
+    pub changes: Vec<PackageChange>,
+    pub has_downgrades: bool,
+    pub download_size_bytes: Option<u64>,
+    pub disk_space_change_bytes: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PackageChange {
+    pub package: String,
+    pub version: Option<String>,
+    pub installed_version: Option<String>,
+    pub action: PackageAction,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageAction {
+    Install,
+    Upgrade,
+    Downgrade,
+    Reinstall,
+    Remove,
 }
 
 #[derive(Debug, Serialize)]
@@ -114,24 +137,53 @@ pub fn inspect_deb(path: String) -> Result<DebMetadata, String> {
 pub fn simulate_install(path: String) -> Result<SimulationResult, String> {
     let path = canonical_deb_path(&path)?;
     let target_package = deb_control_field(&path, "Package")?;
-    let output = command_output(
+    let simulation = command_output(
         "apt-get",
         &[OsStr::new("-s"), OsStr::new("install"), path.as_os_str()],
     )?;
 
-    if !output.status.success() {
-        return Err(friendly_error(&output_text(&output), None));
+    if !simulation.status.success() {
+        return Err(friendly_error(&output_text(&simulation), None));
     }
 
-    let dependencies = String::from_utf8_lossy(&output.stdout)
+    let changes = output_text(&simulation)
         .lines()
-        .filter_map(parse_simulated_package)
-        .filter(|package| package.package != target_package)
+        .filter_map(parse_simulated_change)
+        .map(classify_package_change)
+        .collect::<Result<Vec<_>, _>>()?;
+    let dependencies = changes
+        .iter()
+        .filter(|change| {
+            change.package != target_package && !matches!(change.action, PackageAction::Remove)
+        })
+        .map(|change| SimulatedPackage {
+            package: change.package.clone(),
+            version: change.version.clone(),
+        })
         .collect::<Vec<_>>();
+
+    let has_downgrades = changes
+        .iter()
+        .any(|change| matches!(change.action, PackageAction::Downgrade));
+    let mut estimate_arguments = vec![OsStr::new("--print-uris"), OsStr::new("--yes")];
+    if has_downgrades {
+        estimate_arguments.push(OsStr::new("--allow-downgrades"));
+    }
+    estimate_arguments.push(OsStr::new("install"));
+    estimate_arguments.push(path.as_os_str());
+    let estimates = command_output("apt-get", &estimate_arguments)?;
+    if !estimates.status.success() {
+        return Err(friendly_error(&output_text(&estimates), None));
+    }
+    let estimates = output_text(&estimates);
 
     Ok(SimulationResult {
         dependencies_satisfied: dependencies.is_empty(),
         dependencies,
+        changes,
+        has_downgrades,
+        download_size_bytes: parse_apt_download_size(&estimates),
+        disk_space_change_bytes: parse_disk_space_change(&estimates),
     })
 }
 
@@ -341,14 +393,142 @@ fn installed_version(package: &str) -> Result<Option<String>, String> {
     }
 }
 
-fn parse_simulated_package(line: &str) -> Option<SimulatedPackage> {
-    let remainder = line.strip_prefix("Inst ")?;
+struct ParsedPackageChange {
+    package: String,
+    version: Option<String>,
+    installed_version: Option<String>,
+    remove: bool,
+}
+
+fn parse_simulated_change(line: &str) -> Option<ParsedPackageChange> {
+    let (remove, remainder) = if let Some(remainder) = line.strip_prefix("Inst ") {
+        (false, remainder)
+    } else if let Some(remainder) = line.strip_prefix("Remv ") {
+        (true, remainder)
+    } else {
+        return None;
+    };
     let package = remainder.split_whitespace().next()?.to_owned();
-    let version = remainder
+    let installed_version = remainder
         .split_once('(')
-        .and_then(|(_, details)| details.split_whitespace().next())
-        .map(str::to_owned);
-    Some(SimulatedPackage { package, version })
+        .map(|(installed, _)| installed)
+        .unwrap_or(remainder)
+        .split_once('[')
+        .and_then(|(_, version)| version.split_once(']'))
+        .map(|(version, _)| version.to_owned());
+    let version = if remove {
+        installed_version.clone()
+    } else {
+        remainder
+            .split_once('(')
+            .and_then(|(_, details)| details.split_whitespace().next())
+            .map(str::to_owned)
+    };
+    Some(ParsedPackageChange {
+        package,
+        version,
+        installed_version,
+        remove,
+    })
+}
+
+fn classify_package_change(change: ParsedPackageChange) -> Result<PackageChange, String> {
+    let action = if change.remove {
+        PackageAction::Remove
+    } else if let Some(installed_version) = change.installed_version.as_deref() {
+        let candidate_version = change.version.as_deref().ok_or_else(|| {
+            format!(
+                "Versi paket {} tidak dapat dibaca dari simulasi APT.",
+                change.package
+            )
+        })?;
+        match compare_debian_versions(installed_version, candidate_version)? {
+            Ordering::Less => PackageAction::Upgrade,
+            Ordering::Greater => PackageAction::Downgrade,
+            Ordering::Equal => PackageAction::Reinstall,
+        }
+    } else {
+        PackageAction::Install
+    };
+
+    Ok(PackageChange {
+        package: change.package,
+        version: change.version,
+        installed_version: change.installed_version,
+        action,
+    })
+}
+
+fn compare_debian_versions(left: &str, right: &str) -> Result<Ordering, String> {
+    for (comparison, ordering) in [("lt", Ordering::Less), ("gt", Ordering::Greater)] {
+        let output = command_output(
+            "dpkg",
+            &[
+                OsStr::new("--compare-versions"),
+                OsStr::new(left),
+                OsStr::new(comparison),
+                OsStr::new(right),
+            ],
+        )?;
+        match output.status.code() {
+            Some(0) => return Ok(ordering),
+            Some(1) => {}
+            _ => {
+                return Err(format!(
+                    "Versi paket tidak dapat dibandingkan: {left} dan {right}."
+                ));
+            }
+        }
+    }
+    Ok(Ordering::Equal)
+}
+
+fn parse_apt_download_size(output: &str) -> Option<u64> {
+    let mut total = 0_u64;
+    for line in output.lines().filter(|line| line.starts_with('\'')) {
+        let mut fields = line.split_whitespace();
+        let uri = fields.next()?.trim_matches('\'');
+        let _filename = fields.next()?;
+        let size = fields.next()?.parse::<u64>().ok()?;
+        if !uri.starts_with("file:") {
+            total = total.checked_add(size)?;
+        }
+    }
+    Some(total)
+}
+
+fn parse_disk_space_change(output: &str) -> Option<i64> {
+    let line = output
+        .lines()
+        .find(|line| line.trim_start().starts_with("After this operation, "))?
+        .trim();
+    let details = line.strip_prefix("After this operation, ")?;
+    let mut fields = details.split_whitespace();
+    let amount = fields.next()?.parse::<f64>().ok()?;
+    let unit = fields.next()?;
+    let remaining = fields.collect::<Vec<_>>().join(" ");
+    let multiplier = match unit {
+        "B" => 1.0,
+        "kB" => 1_000.0,
+        "MB" => 1_000_000.0,
+        "GB" => 1_000_000_000.0,
+        "TB" => 1_000_000_000_000.0,
+        _ => return None,
+    };
+    let bytes = amount * multiplier;
+    if !bytes.is_finite() || bytes > i64::MAX as f64 {
+        return None;
+    }
+    let bytes = bytes.round() as i64;
+    if remaining.ends_with("disk space will be freed.") {
+        Some(-bytes)
+    } else if remaining.ends_with("disk space will be used.")
+        || remaining.ends_with("additional disk space will be used.")
+    {
+        Some(bytes)
+    } else {
+        None
+    }
 }
 
 fn command_output(program: &str, arguments: &[&OsStr]) -> Result<std::process::Output, String> {
@@ -503,18 +683,44 @@ fn join_log_reader(
 #[cfg(test)]
 mod tests {
     use super::{
-        friendly_error, is_valid_package_name, normalize_description, parse_apt_progress,
-        parse_simulated_package,
+        friendly_error, is_valid_package_name, normalize_description, parse_apt_download_size,
+        parse_apt_progress, parse_disk_space_change, parse_simulated_change,
     };
 
     #[test]
     fn parses_apt_simulation_install_lines() {
-        let package = parse_simulated_package("Inst libexample (1.2.3 repo [amd64])")
+        let package = parse_simulated_change("Inst libexample (1.2.3 repo [amd64])")
             .expect("Inst line should be parsed");
 
         assert_eq!(package.package, "libexample");
         assert_eq!(package.version.as_deref(), Some("1.2.3"));
-        assert!(parse_simulated_package("Conf libexample (1.2.3)").is_none());
+        assert_eq!(package.installed_version, None);
+        assert!(!package.remove);
+
+        let upgraded =
+            parse_simulated_change("Inst libexample [1.0] (1.2.3 repo [amd64])").unwrap();
+        assert_eq!(upgraded.installed_version.as_deref(), Some("1.0"));
+        assert_eq!(upgraded.version.as_deref(), Some("1.2.3"));
+
+        let removed = parse_simulated_change("Remv libexample [1.2.3]").unwrap();
+        assert!(removed.remove);
+        assert_eq!(removed.installed_version.as_deref(), Some("1.2.3"));
+        assert!(parse_simulated_change("Conf libexample (1.2.3)").is_none());
+    }
+
+    #[test]
+    fn parses_apt_download_and_disk_space_estimates() {
+        let output = concat!(
+            "'https://example.invalid/libexample.deb' libexample.deb 2048 SHA256:abc\n",
+            "'file:/tmp/local.deb' local.deb 4096 MD5Sum:abc\n",
+            "After this operation, 1.2 MB of additional disk space will be used.\n",
+        );
+        assert_eq!(parse_apt_download_size(output), Some(2048));
+        assert_eq!(parse_disk_space_change(output), Some(1_200_000));
+        assert_eq!(
+            parse_disk_space_change("After this operation, 512 kB disk space will be freed."),
+            Some(-512_000)
+        );
     }
 
     #[test]

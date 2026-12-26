@@ -41,6 +41,17 @@ interface SimulatedPackage {
 interface SimulationResult {
   dependencies: SimulatedPackage[];
   dependencies_satisfied: boolean;
+  changes: PackageChange[];
+  has_downgrades: boolean;
+  download_size_bytes: number | null;
+  disk_space_change_bytes: number | null;
+}
+
+interface PackageChange {
+  package: string;
+  version: string | null;
+  installed_version: string | null;
+  action: "install" | "upgrade" | "downgrade" | "reinstall" | "remove";
 }
 
 interface InstallResult {
@@ -587,47 +598,104 @@ function DependencyCheck({
             </button>
           </div>
         </Alert>
-      ) : simulation?.dependencies_satisfied ? (
-        <div className="flex items-start gap-3 border-y border-emerald-200 py-5 text-emerald-800 dark:border-emerald-900 dark:text-emerald-300">
-          <CheckIcon className="mt-0.5 h-5 w-5 shrink-0" />
-          <div>
-            <h3 className="text-sm font-semibold">{t.allReady}</h3>
-            <p className="mt-1 text-sm text-emerald-800/75 dark:text-emerald-300/75">
-              {t.noExtraDependencies}
-            </p>
-          </div>
-        </div>
       ) : simulation ? (
-        <div className="border-y border-slate-200 dark:border-slate-700">
-          <div className="flex items-center justify-between gap-4 py-4">
-            <div>
-              <h3 className="text-sm font-semibold">{t.additionalPackages}</h3>
-              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                {t.aptPlan}
-              </p>
+        <div className="space-y-6">
+          {simulation.dependencies_satisfied ? (
+            <div className="flex items-start gap-3 border-y border-emerald-200 py-5 text-emerald-800 dark:border-emerald-900 dark:text-emerald-300">
+              <CheckIcon className="mt-0.5 h-5 w-5 shrink-0" />
+              <div>
+                <h3 className="text-sm font-semibold">{t.allReady}</h3>
+                <p className="mt-1 text-sm text-emerald-800/75 dark:text-emerald-300/75">
+                  {t.noExtraDependencies}
+                </p>
+              </div>
             </div>
-            <span className="shrink-0 text-sm font-medium tabular-nums">
-              {t.packageCount(simulation.dependencies.length)}
-            </span>
-          </div>
-          {simulation.dependencies.length > 0 ? (
-            <ul className="max-h-64 divide-y divide-slate-100 overflow-y-auto dark:divide-slate-800">
-              {simulation.dependencies.map((dependency) => (
-                <li
-                  className="flex items-center justify-between gap-4 py-3 text-sm"
-                  key={`${dependency.package}-${dependency.version ?? "latest"}`}
-                >
-                  <span className="break-all font-medium">{dependency.package}</span>
-                  <span className="shrink-0 text-xs text-slate-500 dark:text-slate-400">
-                    {dependency.version ?? t.availableVersion}
-                  </span>
-                </li>
-              ))}
-            </ul>
           ) : (
-            <p className="border-t border-slate-100 py-4 text-sm text-slate-500 dark:border-slate-800 dark:text-slate-400">
-              {t.noneToInstall}
-            </p>
+            <div className="flex items-start gap-3 border-y border-slate-200 py-5 dark:border-slate-700">
+              <div>
+                <h3 className="text-sm font-semibold">{t.additionalPackages}</h3>
+                <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
+                  {t.packageCount(simulation.dependencies.length)}
+                </p>
+              </div>
+            </div>
+          )}
+
+          <div className="border-y border-slate-200 dark:border-slate-700">
+            <h3 className="py-4 text-sm font-semibold">{t.installImpact}</h3>
+            <dl className="grid gap-4 border-t border-slate-100 py-4 dark:border-slate-800 sm:grid-cols-2">
+              <ImpactCard
+                label={t.packagesToInstall}
+                value={countChanges(simulation.changes, "install")}
+              />
+              <ImpactCard
+                label={t.packagesToUpgrade}
+                value={countChanges(simulation.changes, "upgrade")}
+              />
+              <ImpactCard
+                label={t.packagesToDowngrade}
+                value={countChanges(simulation.changes, "downgrade")}
+              />
+              <ImpactCard
+                label={t.packagesToReinstall}
+                value={countChanges(simulation.changes, "reinstall")}
+              />
+              <ImpactCard
+                label={t.packagesToRemove}
+                value={countChanges(simulation.changes, "remove")}
+              />
+              <ImpactCard
+                label={t.downloadEstimate}
+                value={
+                  simulation.download_size_bytes === null
+                    ? t.estimateUnavailable
+                    : formatBytes(simulation.download_size_bytes, language)
+                }
+              />
+              <ImpactCard
+                label={t.diskSpaceChange}
+                value={
+                  simulation.disk_space_change_bytes === null
+                    ? t.estimateUnavailable
+                    : simulation.disk_space_change_bytes < 0
+                      ? t.spaceWillBeFreed(
+                          formatBytes(-simulation.disk_space_change_bytes, language),
+                        )
+                      : t.spaceWillBeUsed(
+                          formatBytes(simulation.disk_space_change_bytes, language),
+                        )
+                }
+              />
+            </dl>
+            {simulation.changes.length > 0 ? (
+              <ul className="max-h-64 divide-y divide-slate-100 overflow-y-auto dark:divide-slate-800">
+                {simulation.changes.map((change) => (
+                  <li
+                    className="flex items-start justify-between gap-4 py-3 text-sm"
+                    key={`${change.package}-${change.action}`}
+                  >
+                    <span className="break-all font-medium">{change.package}</span>
+                    <span className="shrink-0 text-right text-xs text-slate-500 dark:text-slate-400">
+                      {packageActionLabel(change.action, t)}
+                      {change.action === "upgrade" || change.action === "downgrade" ? (
+                        <span className="block">
+                          {change.installed_version} → {change.version}
+                        </span>
+                      ) : change.version ? (
+                        <span className="block">{change.version}</span>
+                      ) : null}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="border-t border-slate-100 py-4 text-sm text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                {t.noPackageChanges}
+              </p>
+            )}
+          </div>
+          {simulation.has_downgrades && (
+            <Alert>{t.downgradeBlocked}</Alert>
           )}
         </div>
       ) : null}
@@ -639,7 +707,7 @@ function DependencyCheck({
         </button>
         <button
           className="button-primary"
-          disabled={busy || Boolean(error) || !simulation}
+          disabled={busy || Boolean(error) || !simulation || simulation.has_downgrades}
           onClick={onInstall}
           type="button"
         >
@@ -649,6 +717,34 @@ function DependencyCheck({
       </div>
     </div>
   );
+}
+
+function ImpactCard({ label, value }: { label: string; value: string | number }) {
+  return (
+    <div>
+      <dt className="text-xs text-slate-500 dark:text-slate-400">{label}</dt>
+      <dd className="mt-1 text-sm font-medium">{value}</dd>
+    </div>
+  );
+}
+
+function countChanges(changes: PackageChange[], action: PackageChange["action"]) {
+  return changes.filter((change) => change.action === action).length;
+}
+
+function packageActionLabel(action: PackageChange["action"], t: Copy) {
+  switch (action) {
+    case "install":
+      return t.actionInstall;
+    case "upgrade":
+      return t.actionUpgrade;
+    case "downgrade":
+      return t.actionDowngrade;
+    case "reinstall":
+      return t.actionReinstall;
+    case "remove":
+      return t.actionRemove;
+  }
 }
 
 function Installing({
