@@ -52,6 +52,7 @@ interface InstallResult {
 interface InstallLog {
   stream: "stdout" | "stderr";
   line: string;
+  progress?: number | null;
 }
 
 const UiContext = createContext<{ language: Language; t: Copy }>({
@@ -200,7 +201,8 @@ function App() {
       unlisten = await listen<InstallLog>("install-log", (event) => {
         const entry = event.payload;
         setLogs((current) => [...current.slice(-599), entry]);
-        setProgress((current) => Math.max(current, progressForLog(entry.line)));
+        const nextProgress = progressFromLog(entry);
+        setProgress((current) => Math.max(current, nextProgress));
       });
 
       const installResult =
@@ -916,6 +918,16 @@ function progressForLog(line: string) {
     return 20;
   }
   return 8;
+}
+
+function progressFromLog(entry: InstallLog) {
+  if (entry.progress == null) return progressForLog(entry.line);
+
+  const fraction = entry.progress / 100;
+  if (entry.line.startsWith("dlstatus:")) {
+    return 5 + Math.round(fraction * 35);
+  }
+  return 40 + Math.round(fraction * 55);
 }
 
 function progressLabel(progress: number, t: Copy) {

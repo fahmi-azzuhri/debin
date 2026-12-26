@@ -49,6 +49,7 @@ pub struct InstallResult {
 struct InstallLog {
     stream: &'static str,
     line: String,
+    progress: Option<u8>,
 }
 
 struct ReadOutput {
@@ -135,39 +136,53 @@ pub fn simulate_install(path: String) -> Result<SimulationResult, String> {
 }
 
 #[tauri::command]
-pub fn install_deb(window: tauri::Window, path: String) -> Result<InstallResult, String> {
-    let path = canonical_deb_path(&path)?;
-    let package_name = deb_control_field(&path, "Package")?;
-    let reinstall = installed_version(&package_name)?.is_some();
-    let mut arguments = vec![OsStr::new("install")];
-    if reinstall {
-        arguments.push(OsStr::new("--reinstall"));
-    }
-    arguments.push(OsStr::new("-y"));
-    arguments.push(path.as_os_str());
+pub async fn install_deb(window: tauri::Window, path: String) -> Result<InstallResult, String> {
+    run_in_background(move || {
+        let path = canonical_deb_path(&path)?;
+        let package_name = deb_control_field(&path, "Package")?;
+        let reinstall = installed_version(&package_name)?.is_some();
+        let mut arguments = vec![OsStr::new("install")];
+        if reinstall {
+            arguments.push(OsStr::new("--reinstall"));
+        }
+        arguments.push(OsStr::new("-y"));
+        arguments.push(path.as_os_str());
 
-    run_privileged_apt(window, &arguments, "install")
+        run_privileged_apt(window, &arguments, "install")
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn uninstall_package(
+pub async fn uninstall_package(
     window: tauri::Window,
     package_name: String,
 ) -> Result<InstallResult, String> {
-    if !is_valid_package_name(&package_name) {
-        return Err("Nama paket tidak valid.".to_owned());
-    }
+    run_in_background(move || {
+        if !is_valid_package_name(&package_name) {
+            return Err("Nama paket tidak valid.".to_owned());
+        }
 
-    run_privileged_apt(
-        window,
-        &[
-            OsStr::new("remove"),
-            OsStr::new("-y"),
-            OsStr::new("--"),
-            OsStr::new(&package_name),
-        ],
-        "remove",
-    )
+        run_privileged_apt(
+            window,
+            &[
+                OsStr::new("remove"),
+                OsStr::new("-y"),
+                OsStr::new("--"),
+                OsStr::new(&package_name),
+            ],
+            "remove",
+        )
+    })
+    .await
+}
+
+async fn run_in_background(
+    action: impl FnOnce() -> Result<InstallResult, String> + Send + 'static,
+) -> Result<InstallResult, String> {
+    tauri::async_runtime::spawn_blocking(action)
+        .await
+        .map_err(|error| format!("Proses installer berhenti secara tidak terduga: {error}"))?
 }
 
 fn run_privileged_apt(
@@ -180,6 +195,8 @@ fn run_privileged_apt(
         .arg(format!("LC_ALL={LOCALE}"))
         .arg(format!("DEBIAN_FRONTEND={DEBIAN_FRONTEND}"))
         .arg("apt-get")
+        .arg("-o")
+        .arg("APT::Status-Fd=1")
         .args(arguments)
         .env("LC_ALL", LOCALE)
         .env("DEBIAN_FRONTEND", DEBIAN_FRONTEND)
@@ -422,11 +439,13 @@ where
             let display_line = line
                 .trim_end_matches(|character| character == '\r' || character == '\n')
                 .to_owned();
+            let progress = parse_apt_progress(&display_line);
             if let Err(error) = window.emit(
                 "install-log",
                 InstallLog {
                     stream,
                     line: display_line,
+                    progress,
                 },
             ) {
                 if event_error.is_none() {
@@ -437,6 +456,21 @@ where
 
         Ok(ReadOutput { text, event_error })
     })
+}
+
+fn parse_apt_progress(line: &str) -> Option<u8> {
+    let fields = line.splitn(5, ':').collect::<Vec<_>>();
+    let percentage = match fields.first().copied()? {
+        "pmstatus" => fields.get(2)?,
+        "dlstatus" => fields.get(3)?,
+        _ => return None,
+    }
+    .parse::<f32>()
+    .ok()?;
+
+    percentage
+        .is_finite()
+        .then(|| percentage.round().clamp(0.0, 100.0) as u8)
 }
 
 fn wait_for_child(child: &mut Child) -> Result<ExitStatus, String> {
@@ -469,7 +503,8 @@ fn join_log_reader(
 #[cfg(test)]
 mod tests {
     use super::{
-        friendly_error, is_valid_package_name, normalize_description, parse_simulated_package,
+        friendly_error, is_valid_package_name, normalize_description, parse_apt_progress,
+        parse_simulated_package,
     };
 
     #[test]
@@ -480,6 +515,23 @@ mod tests {
         assert_eq!(package.package, "libexample");
         assert_eq!(package.version.as_deref(), Some("1.2.3"));
         assert!(parse_simulated_package("Conf libexample (1.2.3)").is_none());
+    }
+
+    #[test]
+    fn parses_apt_progress_status_lines() {
+        assert_eq!(
+            parse_apt_progress("pmstatus:libexample:42.5:Unpacking"),
+            Some(43)
+        );
+        assert_eq!(
+            parse_apt_progress("dlstatus:2:4:50.000:Downloading"),
+            Some(50)
+        );
+        assert_eq!(
+            parse_apt_progress("pmstatus:libexample:not-a-number:x"),
+            None
+        );
+        assert_eq!(parse_apt_progress("apt-get output"), None);
     }
 
     #[test]
