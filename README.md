@@ -6,6 +6,14 @@ Debin is a small desktop installer for local Debian packages. It inspects a
 `.deb` file, checks its architecture and dependencies, then installs it through
 APT with PolicyKit authentication.
 
+## Why Debin?
+
+Debin began with a frustration of my own: installing software on Linux felt
+less straightforward to me than it did on Windows. I often found instructions
+that expected me to type commands into a terminal, and I wanted a simpler,
+step-by-step way to install local `.deb` files. That idea became Debin—a small
+GUI installer designed to make the process easier to follow.
+
 ## Features
 
 - Open a package from the file manager, choose one in Debin, or pass its path
@@ -67,6 +75,15 @@ Debin is licensed under the MIT License. See [LICENSE](./LICENSE).
 Debin adalah pemasang desktop untuk file paket Debian lokal. Aplikasi
 memeriksa detail paket, arsitektur, dan dependensi sebelum memasangnya melalui
 APT. Autentikasi administrator dilakukan oleh PolicyKit.
+
+### Kenapa Debin?
+
+Debin berawal dari keresahan saya sendiri. Bagi saya, memasang aplikasi di
+Linux terasa kurang sederhana dibandingkan di Windows karena banyak panduan
+mengharuskan saya mengetik perintah di terminal. Saya ingin cara yang lebih
+mudah diikuti untuk memasang file `.deb`, langkah demi langkah. Dari ide itu,
+lahirlah Debin: aplikasi GUI kecil untuk membantu proses pemasangan terasa
+lebih sederhana.
 
 ### Fitur
 
