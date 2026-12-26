@@ -1,0 +1,52 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Debin",
+  "version": "0.1.0",
+  "identifier": "id.debin.installer",
+  "mainBinaryName": "debwizard",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Debin",
+        "width": 900,
+        "height": 640,
+        "minWidth": 720,
+        "minHeight": 520
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["deb"],
+    "icon": ["icons/icon.png"],
+    "category": "Utility",
+    "shortDescription": "Just Click to Install .deb",
+    "longDescription": "Install Debian packages with a simple desktop installer.",
+    "fileAssociations": [
+      {
+        "ext": ["deb"],
+        "name": "Debian package",
+        "mimeType": "application/vnd.debian.binary-package"
+      }
+    ],
+    "linux": {
+      "deb": {
+        "depends": [
+          "pkexec | policykit-1",
+          "apt",
+          "dpkg"
+        ],
+        "desktopTemplate": "debin.desktop.hbs"
+      }
+    }
+  }
+}
