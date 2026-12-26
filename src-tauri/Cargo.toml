@@ -1,6 +1,6 @@
 [package]
 name = "debin"
-version = "0.1.0"
+version = "1.0.0"
 description = "GUI installer for Debian packages"
 authors = ["Debin contributors"]
 license = "MIT"
