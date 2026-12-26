@@ -82,95 +82,9 @@ npm run tauri -- build --bundles deb
 The Debian package is written to
 `src-tauri/target/release/bundle/deb/`.
 
-## Publish the APT repository
-
-GitHub Actions publishes a signed APT repository when a version tag is pushed.
-Before the first release:
-
-1. In **Settings → Pages**, set the deployment source to **GitHub Actions**.
-2. Generate a dedicated GPG signing key locally:
-
-   ```sh
-   gpg --full-generate-key
-   gpg --list-secret-keys --keyid-format long
-   gpg --armor --export-secret-keys <fingerprint> > debin-apt-signing-key.asc
-   ```
-
-3. Add the exported key as the repository Actions secret `APT_SIGNING_KEY` and
-   its passphrase as `APT_SIGNING_KEY_PASSPHRASE`. Keep the key file private;
-   never commit it.
-4. Keep the versions in `package.json`, `src-tauri/Cargo.toml`, and
-   `src-tauri/tauri.conf.json` in sync.
-5. Push a matching version tag, for example `v0.1.0`.
-
-The workflow publishes `amd64` and `arm64` packages to GitHub Pages and signs the APT
-metadata. Never commit the private signing key to the repository.
 
 ## License
 
 Debin is licensed under the MIT License. See [LICENSE](./LICENSE).
 
----
-
-## Bahasa Indonesia
-
-Debin adalah pemasang desktop untuk file paket Debian lokal. Aplikasi
-memeriksa detail paket, arsitektur, dan dependensi sebelum memasangnya melalui
-APT. Autentikasi administrator dilakukan oleh PolicyKit.
-
-### Kenapa Debin?
-
-Debin berawal dari keresahan saya sendiri. Bagi saya, memasang aplikasi di
-Linux terasa kurang sederhana dibandingkan di Windows karena banyak panduan
-mengharuskan saya mengetik perintah di terminal. Saya ingin cara yang lebih
-mudah diikuti untuk memasang file `.deb`, langkah demi langkah. Dari ide itu,
-lahirlah Debin: aplikasi GUI kecil untuk membantu proses pemasangan terasa
-lebih sederhana.
-
-### Fitur
-
-- Buka paket dari file manager, pilih file di Debin, atau berikan path melalui
-  command line.
-- Periksa detail paket, versi terpasang, arsitektur, dan simulasi perubahan APT
-  sebelum pemasangan.
-- Pilih beberapa paket `.deb` sekaligus dan periksa dampak pemasangan gabungan.
-- Lihat riwayat pemasangan lokal dan salin log APT untuk mencari masalah.
-- Pasang ulang, perbarui, atau hapus paket yang sudah terpasang.
-- Publikasi paket APT bertanda tangan untuk `amd64` dan `arm64`.
-- Lihat progres pemasangan dan buka log APT bila diperlukan.
-- Ganti bahasa antarmuka antara Bahasa Indonesia dan English.
-
-### Persyaratan
-
-Debin ditujukan untuk distro Linux berbasis Debian. Pemasangan paket
-membutuhkan `apt`, `dpkg`, dan `pkexec` (PolicyKit). Aplikasi menggunakan GTK 3
-dan WebKitGTK 4.1.
-
-### Instalasi dan build
-
-Gunakan perintah instalasi dan build di bagian atas. Hasil paket `.deb` berada
-di `src-tauri/target/release/bundle/deb/`.
-
-### Memasang dari APT repository
-
-Untuk pemasangan pertama di komputer `amd64` atau `arm64`, jalankan perintah ini di
-Terminal:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/fahmi-azzuhri/debin/main/scripts/install-debin.sh | bash
-```
-
-Script akan menambahkan key dan sumber APT, memperbarui daftar paket, lalu
-memasang Debin. Script menggunakan `sudo` untuk perubahan sistem. Setelah
-pemasangan pertama, pembaruan bisa dilakukan dengan `sudo apt update && sudo
-apt install debin`.
-
-### Publikasi repository
-
-Workflow GitHub Actions menerbitkan repository APT bertanda tangan saat tag
-versi di-push. Aktifkan GitHub Pages dengan sumber **GitHub Actions**, lalu
-buat key GPG khusus dengan `gpg --full-generate-key`. Ekspor private key dengan
-`gpg --armor --export-secret-keys <fingerprint>` dan masukkan hasilnya ke secret
-`APT_SIGNING_KEY`; masukkan passphrase ke `APT_SIGNING_KEY_PASSPHRASE`. Simpan
-file key dengan aman dan jangan commit ke repository.
 
