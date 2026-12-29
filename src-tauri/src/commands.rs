@@ -245,25 +245,56 @@ pub fn check_debin_update() -> Result<DebinUpdateInfo, String> {
 }
 
 #[tauri::command]
+pub fn is_debin_release_newer(release_version: String) -> Result<bool, String> {
+    if !is_valid_debian_version(&release_version) {
+        return Err("Versi rilis Debin dari GitHub tidak valid.".to_owned());
+    }
+
+    let current_version =
+        installed_version("debin")?.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+    Ok(compare_debian_versions(&release_version, &current_version)? == Ordering::Greater)
+}
+
+#[tauri::command]
 pub async fn update_debin(
     window: tauri::Window,
     expected_version: String,
 ) -> Result<InstallResult, String> {
     run_in_background(move || {
+        if !is_valid_debian_version(&expected_version) {
+            return Err("Versi rilis Debin dari GitHub tidak valid.".to_owned());
+        }
+
+        let installed = installed_version("debin")?;
+        let Some(installed_version) = installed else {
+            return Err(
+                "Debin belum terpasang melalui APT, jadi tidak dapat diperbarui di sini."
+                    .to_owned(),
+            );
+        };
+        if compare_debian_versions(&expected_version, &installed_version)? != Ordering::Greater {
+            return Err(
+                "Versi Debin yang tersedia berubah. Periksa pembaruan lagi sebelum melanjutkan."
+                    .to_owned(),
+            );
+        }
+
+        let refresh = run_privileged_apt(window.clone(), &[OsStr::new("update")], "refresh")?;
+        if !refresh.success {
+            return Ok(refresh);
+        }
+
         let update = check_debin_update_status()?;
         if !update.installed {
-            return Err("Debin belum terpasang melalui APT, jadi tidak dapat diperbarui di sini."
-                .to_owned());
+            return Err(
+                "Debin belum terpasang melalui APT, jadi tidak dapat diperbarui di sini."
+                    .to_owned(),
+            );
         }
-        if !update.repository_available {
-            return Err("Paket Debin tidak ditemukan di indeks repositori APT. Perbarui daftar paket lalu coba lagi."
-                .to_owned());
-        }
-        if !update.update_available
-            || update.candidate_version.as_deref() != Some(expected_version.as_str())
-        {
-            return Err("Versi Debin yang tersedia berubah. Periksa pembaruan lagi sebelum melanjutkan."
-                .to_owned());
+        if update.candidate_version.as_deref() != Some(expected_version.as_str()) {
+            return Err(
+                "Rilis GitHub belum tersedia di repositori APT. Coba lagi nanti.".to_owned(),
+            );
         }
 
         let package_version = format!("debin={expected_version}");
@@ -755,6 +786,17 @@ fn is_valid_package_name(package_name: &str) -> bool {
         && characters.all(|character| matches!(character, 'a'..='z' | '0'..='9' | '+' | '.' | '-'))
 }
 
+fn is_valid_debian_version(version: &str) -> bool {
+    version.len() <= 128
+        && version
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_digit())
+        && version.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '.' | '+' | '~' | ':' | '-')
+        })
+}
+
 fn canonical_deb_path(path: &str) -> Result<PathBuf, String> {
     let input = Path::new(path);
     if input.extension() != Some(OsStr::new("deb")) {
@@ -1179,11 +1221,11 @@ fn join_log_reader(
 #[cfg(test)]
 mod tests {
     use super::{
-        desktop_entry_name, friendly_error, is_application_desktop_file, is_valid_package_name,
-        normalize_description, os_release_value, package_plans_match, parse_apt_download_size,
-        parse_apt_progress, parse_debin_repo_candidate, parse_disk_space_change,
-        parse_sha256sum_output, parse_simulated_change, redact_diagnostic_paths, PackageAction,
-        PackageChange,
+        desktop_entry_name, friendly_error, is_application_desktop_file, is_valid_debian_version,
+        is_valid_package_name, normalize_description, os_release_value, package_plans_match,
+        parse_apt_download_size, parse_apt_progress, parse_debin_repo_candidate,
+        parse_disk_space_change, parse_sha256sum_output, parse_simulated_change,
+        redact_diagnostic_paths, PackageAction, PackageChange,
     };
 
     #[test]
@@ -1386,6 +1428,15 @@ mod tests {
             parse_debin_repo_candidate("debin:\n  Candidate: (none)\n"),
             None
         );
+    }
+
+    #[test]
+    fn validates_debian_release_versions() {
+        assert!(is_valid_debian_version("1.2.3"));
+        assert!(is_valid_debian_version("1:2.3.4-1"));
+        assert!(!is_valid_debian_version("v1.2.3"));
+        assert!(!is_valid_debian_version("1.2.3; rm -rf /"));
+        assert!(!is_valid_debian_version(&format!("1{}", "0".repeat(128))));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "debin"
-version = "1.1.0"
+version = "2.0.0"
 description = "GUI installer for Debian packages"
 authors = ["Debin contributors"]
 license = "MIT"
@@ -17,3 +17,4 @@ tauri-build = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+serde_json = "1"

@@ -10,12 +10,14 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import packageJson from "../package.json";
 import {
   copy,
   translateBackendMessage,
   type Copy,
   type Language,
 } from "./i18n";
+import Copot from "./Copot";
 
 type Step = 1 | 2 | 3 | 4;
 type Operation = "install" | "remove" | "update";
@@ -26,6 +28,12 @@ interface DebinUpdateInfo {
   repository_available: boolean;
   installed: boolean;
   update_available: boolean;
+}
+
+interface DebinRelease {
+  version: string;
+  name: string;
+  body: string;
 }
 
 interface DebMetadata {
@@ -101,6 +109,8 @@ const UiContext = createContext<{ language: Language; t: Copy }>({
 
 function App() {
   const [language, setLanguage] = useState<Language>("en");
+  const [activeView, setActiveView] = useState<"installer" | "uninstaller">("installer");
+  const [uninstallBusy, setUninstallBusy] = useState(false);
   const t = copy[language];
   const [step, setStep] = useState<Step>(1);
   const [startup, setStartup] = useState(true);
@@ -129,8 +139,11 @@ function App() {
   const [showHistory, setShowHistory] = useState(false);
   const [historyDetails, setHistoryDetails] = useState<string | null>(null);
   const [updateInfo, setUpdateInfo] = useState<DebinUpdateInfo | null>(null);
+  const [updateRelease, setUpdateRelease] = useState<DebinRelease | null>(null);
+  const [showUpdatePrompt, setShowUpdatePrompt] = useState(false);
   const [updateCheckBusy, setUpdateCheckBusy] = useState(false);
   const [updateCheckError, setUpdateCheckError] = useState("");
+  const autoUpdateCheckStarted = useRef(false);
 
   useEffect(() => {
     document.documentElement.lang = language;
@@ -210,6 +223,12 @@ function App() {
       unlistenDrop?.();
     };
   }, [loadDebs]);
+
+  useEffect(() => {
+    if (startup || autoUpdateCheckStarted.current) return;
+    autoUpdateCheckStarted.current = true;
+    void checkDebinUpdates(true);
+  }, [startup]);
 
   async function chooseDeb() {
     setError("");
@@ -308,13 +327,57 @@ function App() {
     if (proceed) await runPackageAction("install", expectedChanges);
   }
 
-  async function checkDebinUpdates() {
+  async function checkDebinUpdates(offerUpdate = false) {
     setUpdateCheckBusy(true);
     setUpdateCheckError("");
+    setUpdateRelease(null);
     try {
-      setUpdateInfo(await invoke<DebinUpdateInfo>("check_debin_update"));
+      const info = await invoke<DebinUpdateInfo>("check_debin_update");
+      setUpdateInfo(info);
+
+      const response = await fetch(
+        "https://api.github.com/repos/fahmi-azzuhri/debin/releases/latest",
+        { headers: { Accept: "application/vnd.github+json" } },
+      );
+      if (!response.ok) {
+        throw new Error(t.updateCheckFailed(String(response.status)));
+      }
+      const payload: unknown = await response.json();
+      if (
+        typeof payload !== "object" ||
+        payload === null ||
+        !("tag_name" in payload) ||
+        typeof payload.tag_name !== "string" ||
+        !("draft" in payload) ||
+        payload.draft !== false ||
+        !("prerelease" in payload) ||
+        payload.prerelease !== false
+      ) {
+        throw new Error(t.releaseDataInvalid);
+      }
+
+      const version = payload.tag_name.replace(/^v/, "");
+      if (!/^\d[A-Za-z0-9.+:~-]*$/.test(version)) {
+        throw new Error(t.releaseDataInvalid);
+      }
+      const release = {
+        version,
+        name:
+          "name" in payload && typeof payload.name === "string" && payload.name
+            ? payload.name
+            : `Debin ${version}`,
+        body: "body" in payload && typeof payload.body === "string" ? payload.body : "",
+      };
+      const newer = info.installed
+        ? await invoke<boolean>("is_debin_release_newer", {
+            releaseVersion: release.version,
+          })
+        : false;
+      setUpdateRelease(newer ? release : null);
+      if (newer && offerUpdate && !busy && step === 1 && !metadata) {
+        setShowUpdatePrompt(true);
+      }
     } catch (cause) {
-      setUpdateInfo(null);
       setUpdateCheckError(errorMessage(cause));
     } finally {
       setUpdateCheckBusy(false);
@@ -391,6 +454,8 @@ function App() {
           installed: true,
           update_available: false,
         });
+        setUpdateRelease(null);
+        setShowUpdatePrompt(false);
       }
       if (action === "install" && installResult.success) {
         try {
@@ -520,7 +585,7 @@ function App() {
 
       const report = JSON.stringify(
         {
-          app: "Debin 1.1.0",
+          app: `Debin ${packageJson.version}`,
           generated_at: new Date().toISOString(),
           language,
           operation,
@@ -558,7 +623,7 @@ function App() {
   return (
     <UiContext.Provider value={{ language, t }}>
       <main className="min-h-screen px-5 py-6 text-ink dark:text-slate-100 sm:px-10 sm:py-8">
-        <div className="mx-auto max-w-3xl">
+        <div className={activeView === "uninstaller" ? "mx-auto" : "mx-auto max-w-3xl"}>
           <header className="mb-8 flex items-center justify-between gap-4">
             <div className="flex items-center gap-3">
               <img
@@ -575,22 +640,39 @@ function App() {
             </div>
             <div className="flex flex-wrap items-center justify-end gap-3">
               <button
-                aria-busy={updateCheckBusy}
-                className="text-xs font-medium text-slate-500 hover:text-slate-800 disabled:opacity-50 dark:text-slate-400 dark:hover:text-slate-200"
-                disabled={busy || startup || updateCheckBusy}
-                onClick={() => void checkDebinUpdates()}
-                type="button"
-              >
-                {updateCheckBusy ? t.checkingUpdates : t.checkUpdates}
-              </button>
-              <button
+                aria-pressed={activeView === "uninstaller"}
                 className="text-xs font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
-                onClick={() => void openReleaseNotes()}
+                disabled={uninstallBusy || busy}
+                onClick={() =>
+                  setActiveView((view) =>
+                    view === "installer" ? "uninstaller" : "installer",
+                  )
+                }
                 type="button"
               >
-                {t.releaseNotes}
+                {activeView === "installer" ? t.uninstallApps : t.backToInstaller}
               </button>
-              {history.length > 0 && (
+              {activeView === "installer" && (
+                <button
+                  aria-busy={updateCheckBusy}
+                  className="text-xs font-medium text-slate-500 hover:text-slate-800 disabled:opacity-50 dark:text-slate-400 dark:hover:text-slate-200"
+                  disabled={busy || startup || updateCheckBusy}
+                  onClick={() => void checkDebinUpdates()}
+                  type="button"
+                >
+                  {updateCheckBusy ? t.checkingUpdates : t.checkUpdates}
+                </button>
+              )}
+              {activeView === "installer" && (
+                <button
+                  className="text-xs font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+                  onClick={() => void openReleaseNotes()}
+                  type="button"
+                >
+                  {t.releaseNotes}
+                </button>
+              )}
+              {activeView === "installer" && history.length > 0 && (
                 <button
                   aria-expanded={showHistory}
                   className="text-xs font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
@@ -622,6 +704,14 @@ function App() {
             </div>
           </header>
 
+          {activeView === "uninstaller" ? (
+            <Copot
+              language={language}
+              onBusyChange={setUninstallBusy}
+              onBack={() => setActiveView("installer")}
+            />
+          ) : (
+            <>
           {updateCheckError && (
             <Alert className="mb-5">
               {translateBackendMessage(updateCheckError, language)}
@@ -637,31 +727,20 @@ function App() {
                 <p className="text-sm font-medium">
                   {!updateInfo.installed
                     ? t.updateNotInstalled
-                    : !updateInfo.repository_available
-                      ? t.updateRepositoryUnavailable
-                      : updateInfo.update_available
+                    : updateRelease
                         ? t.updateAvailable(
                             updateInfo.current_version,
-                            updateInfo.candidate_version ?? "",
+                              updateRelease.version,
                           )
                         : t.updateUpToDate(updateInfo.current_version)}
                 </p>
-                {updateInfo.repository_available && (
-                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                    {t.updateListFreshness}
-                  </p>
-                )}
               </div>
-              {updateInfo.update_available && updateInfo.candidate_version && (
+              {updateRelease && (
                 <button
                   className="button-primary shrink-0"
                   disabled={busy}
                   onClick={() =>
-                    void runPackageAction(
-                      "update",
-                      [],
-                      updateInfo.candidate_version ?? undefined,
-                    )
+                    void runPackageAction("update", [], updateRelease.version)
                   }
                   type="button"
                 >
@@ -823,11 +902,13 @@ function App() {
                     if (operation === "install") {
                       void requestInstall();
                     } else if (operation === "update") {
-                      if (updateInfo?.candidate_version) {
+                      if (updateRelease || updateInfo?.candidate_version) {
                         void runPackageAction(
                           "update",
                           [],
-                          updateInfo.candidate_version,
+                          updateRelease?.version ??
+                            updateInfo?.candidate_version ??
+                            undefined,
                         );
                       } else {
                         void checkDebinUpdates();
@@ -841,8 +922,6 @@ function App() {
               )}
             </div>
           </section>
-        </div>
-
         {confirmRemove && metadata && (
           <AccessibleDialog
             onDismiss={() => setConfirmRemove(false)}
@@ -929,6 +1008,52 @@ function App() {
             </div>
           </AccessibleDialog>
         )}
+          {showUpdatePrompt && updateRelease && activeView === "installer" && (
+            <AccessibleDialog
+              onDismiss={() => setShowUpdatePrompt(false)}
+              titleId="update-prompt-title"
+            >
+              <h2 className="text-xl font-semibold" id="update-prompt-title">
+                {t.updatePromptTitle}
+              </h2>
+              <p className="mt-2 text-sm text-slate-600 dark:text-slate-300">
+                {t.updateAvailable(updateInfo?.current_version ?? "", updateRelease.version)}
+              </p>
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                {updateRelease.name}
+              </p>
+              <section className="mt-5">
+                <h3 className="mb-2 text-sm font-semibold">{t.releaseChangelog}</h3>
+                <pre className="max-h-72 overflow-auto whitespace-pre-wrap rounded-md bg-slate-100 p-4 text-xs text-slate-800 dark:bg-slate-800 dark:text-slate-100">
+                  {updateRelease.body || t.noReleaseChangelog}
+                </pre>
+              </section>
+              <div className="mt-6 flex justify-end gap-3">
+                <button
+                  className="button-secondary"
+                  data-dialog-initial
+                  onClick={() => setShowUpdatePrompt(false)}
+                  type="button"
+                >
+                  {t.later}
+                </button>
+                <button
+                  className="button-primary"
+                  disabled={busy}
+                  onClick={() => {
+                    setShowUpdatePrompt(false);
+                    void runPackageAction("update", [], updateRelease.version);
+                  }}
+                  type="button"
+                >
+                  {t.updateApplication}
+                </button>
+              </div>
+            </AccessibleDialog>
+          )}
+            </>
+          )}
+        </div>
       </main>
     </UiContext.Provider>
   );

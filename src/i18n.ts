@@ -119,6 +119,12 @@ export interface Copy {
   checkUpdates: string;
   checkingUpdates: string;
   releaseNotes: string;
+  updatePromptTitle: string;
+  releaseChangelog: string;
+  noReleaseChangelog: string;
+  releaseDataInvalid: string;
+  later: string;
+  updateCheckFailed: (status: string) => string;
   updateAvailable: (current: string, candidate: string) => string;
   updateUpToDate: (version: string) => string;
   updateRepositoryUnavailable: string;
@@ -130,6 +136,8 @@ export interface Copy {
   successUpdate: string;
   failedUpdate: string;
   historyUpdated: string;
+  uninstallApps: string;
+  backToInstaller: string;
 }
 
 export const copy: Record<Language, Copy> = {
@@ -260,8 +268,14 @@ export const copy: Record<Language, Copy> = {
     checkUpdates: "Check for updates",
     checkingUpdates: "Checking…",
     releaseNotes: "Release notes",
+    updatePromptTitle: "Debin update available",
+    releaseChangelog: "What's included in this release",
+    noReleaseChangelog: "This GitHub release has no changelog.",
+    releaseDataInvalid: "GitHub returned invalid release information.",
+    later: "Later",
+    updateCheckFailed: (status) => `Could not check GitHub releases (${status}).`,
     updateAvailable: (current, candidate) =>
-      `Debin ${candidate} is available (currently ${current}) from the Debin APT repository.`,
+      `Debin ${candidate} is available on GitHub (currently ${current}).`,
     updateUpToDate: (version) => `Debin ${version} is up to date.`,
     updateRepositoryUnavailable:
       "No Debin package was found in the local APT package lists. Check the repository setup and refresh package lists with your system updater.",
@@ -276,6 +290,8 @@ export const copy: Record<Language, Copy> = {
     successUpdate: "Debin update installed",
     failedUpdate: "Could not update Debin",
     historyUpdated: "Updated",
+    uninstallApps: "Installed apps",
+    backToInstaller: "Back to installer",
   },
   id: {
     language: "Bahasa",
@@ -404,8 +420,14 @@ export const copy: Record<Language, Copy> = {
     checkUpdates: "Cek pembaruan",
     checkingUpdates: "Memeriksa…",
     releaseNotes: "Catatan rilis",
+    updatePromptTitle: "Pembaruan Debin tersedia",
+    releaseChangelog: "Yang baru di rilis ini",
+    noReleaseChangelog: "Rilis GitHub ini tidak memiliki changelog.",
+    releaseDataInvalid: "GitHub mengirim informasi rilis yang tidak valid.",
+    later: "Nanti",
+    updateCheckFailed: (status) => `Tidak dapat memeriksa rilis GitHub (${status}).`,
     updateAvailable: (current, candidate) =>
-      "Debin " + candidate + " tersedia dari repositori APT Debin (versi saat ini " + current + ").",
+      "Debin " + candidate + " tersedia di GitHub (versi saat ini " + current + ").",
     updateUpToDate: (version) => `Debin ${version} sudah versi terbaru.`,
     updateRepositoryUnavailable:
       "Paket Debin tidak ditemukan di daftar paket APT lokal. Periksa konfigurasi repositori dan perbarui daftar paket melalui aplikasi pembaruan sistem.",
@@ -420,6 +442,8 @@ export const copy: Record<Language, Copy> = {
     successUpdate: "Pembaruan Debin terpasang",
     failedUpdate: "Debin tidak dapat diperbarui",
     historyUpdated: "Diperbarui",
+    uninstallApps: "Aplikasi terpasang",
+    backToInstaller: "Kembali ke installer",
   },
 };
 
@@ -458,6 +482,10 @@ const backendErrors: Record<string, string> = {
     "The Debin package was not found in the APT repository index. Refresh package lists and try again.",
   "Versi Debin yang tersedia berubah. Periksa pembaruan lagi sebelum melanjutkan.":
     "The available Debin version changed. Check for updates again before continuing.",
+  "Versi rilis Debin dari GitHub tidak valid.":
+    "The Debin release version from GitHub is invalid.",
+  "Rilis GitHub belum tersedia di repositori APT. Coba lagi nanti.":
+    "This GitHub release is not available in the APT repository yet. Try again later.",
   "Catatan rilis Debin tidak dapat dibuka.":
     "Could not open Debin's release notes.",
   "Debin berhasil diperbarui. Tutup lalu buka kembali aplikasi agar versi baru digunakan.":
