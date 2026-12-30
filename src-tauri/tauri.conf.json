@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Debin",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "identifier": "id.debin.installer",
   "mainBinaryName": "debin",
   "build": {
@@ -44,7 +44,8 @@
           "pkexec | policykit-1",
           "apt",
           "dpkg",
-          "libglib2.0-bin"
+          "libglib2.0-bin",
+          "squashfs-tools"
         ],
         "desktopTemplate": "debin.desktop.hbs"
       }

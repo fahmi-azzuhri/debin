@@ -49,6 +49,11 @@ pub fn flatpak_available() -> Result<bool, String> {
 }
 
 #[tauri::command]
+pub fn integrate_appimage(path: String) -> Result<String, String> {
+    scanner::appimage::integrate(&path)
+}
+
+#[tauri::command]
 pub fn simulate_apt_uninstall(
     package_name: String,
     purge: bool,

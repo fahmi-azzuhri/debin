@@ -23,6 +23,8 @@ export interface Copy {
   chooseDebFile: string;
   debFileType: string;
   dropHint: string;
+  unsupportedDrop: string;
+  appImageAdded: string;
   chooseAnother: string;
   packageName: string;
   version: string;
@@ -116,6 +118,14 @@ export interface Copy {
   exportDiagnosticReport: string;
   exportingReport: string;
   reportSaved: string;
+  repairPackages: string;
+  repairingPackages: string;
+  successRepair: string;
+  failedRepair: string;
+  historyRepaired: string;
+  repositoryVersionAvailable: (packageName: string, version: string) => string;
+  repositoryCheckFailed: (error: string) => string;
+  addToMenu: string;
   checkUpdates: string;
   checkingUpdates: string;
   releaseNotes: string;
@@ -164,7 +174,9 @@ export const copy: Record<Language, Copy> = {
     chooseFile: "Choose .deb file",
     chooseDebFile: "Choose at least one .deb file.",
     debFileType: "Debian package",
-    dropHint: "You can also drop a .deb file here.",
+    dropHint: "Drop a .deb file to inspect it, or an AppImage to add it to the applications menu.",
+    unsupportedDrop: "Drop a .deb package or an AppImage file.",
+    appImageAdded: "AppImage added to the applications menu.",
     chooseAnother: "Choose another file",
     packageName: "Package",
     version: "Version",
@@ -265,6 +277,16 @@ export const copy: Record<Language, Copy> = {
     exportDiagnosticReport: "Export diagnostic report",
     exportingReport: "Saving report…",
     reportSaved: "Diagnostic report saved.",
+    repairPackages: "Fix broken packages",
+    repairingPackages: "Repairing packages",
+    successRepair: "Package repair complete",
+    failedRepair: "Could not repair packages",
+    historyRepaired: "Repaired packages",
+    repositoryVersionAvailable: (packageName, version) =>
+      `A newer version of ${packageName} (${version}) is available in your APT repositories. You can still install this local package.`,
+    repositoryCheckFailed: (error) =>
+      `Could not check the APT repository version (${error}). You can still install this local package.`,
+    addToMenu: "Add to Applications Menu",
     checkUpdates: "Check for updates",
     checkingUpdates: "Checking…",
     releaseNotes: "Release notes",
@@ -316,7 +338,9 @@ export const copy: Record<Language, Copy> = {
     chooseFile: "Pilih file .deb",
     chooseDebFile: "Pilih setidaknya satu file .deb.",
     debFileType: "Paket Debian",
-    dropHint: "Atau seret file .deb ke sini.",
+    dropHint: "Seret file .deb untuk memeriksanya, atau AppImage untuk menambahkannya ke menu aplikasi.",
+    unsupportedDrop: "Seret paket .deb atau file AppImage.",
+    appImageAdded: "AppImage ditambahkan ke menu aplikasi.",
     chooseAnother: "Pilih file lain",
     packageName: "Paket",
     version: "Versi",
@@ -417,6 +441,16 @@ export const copy: Record<Language, Copy> = {
     exportDiagnosticReport: "Ekspor laporan diagnostik",
     exportingReport: "Menyimpan laporan…",
     reportSaved: "Laporan diagnostik berhasil disimpan.",
+    repairPackages: "Perbaiki paket rusak",
+    repairingPackages: "Memperbaiki paket",
+    successRepair: "Perbaikan paket selesai",
+    failedRepair: "Paket tidak dapat diperbaiki",
+    historyRepaired: "Memperbaiki paket",
+    repositoryVersionAvailable: (packageName, version) =>
+      `Versi ${packageName} yang lebih baru (${version}) tersedia di repositori APT. Anda tetap dapat memasang paket lokal ini.`,
+    repositoryCheckFailed: (error) =>
+      `Versi repositori APT tidak dapat diperiksa (${error}). Anda tetap dapat memasang paket lokal ini.`,
+    addToMenu: "Tambahkan ke Menu Aplikasi",
     checkUpdates: "Cek pembaruan",
     checkingUpdates: "Memeriksa…",
     releaseNotes: "Catatan rilis",
@@ -484,6 +518,10 @@ const backendErrors: Record<string, string> = {
     "The available Debin version changed. Check for updates again before continuing.",
   "Versi rilis Debin dari GitHub tidak valid.":
     "The Debin release version from GitHub is invalid.",
+  "Perbaikan paket selesai.":
+    "Package repair completed.",
+  "Perbaikan paket selesai, tetapi sebagian log tidak dapat dikirim ke jendela aplikasi.":
+    "Package repair completed, but some log output could not be sent to the app window.",
   "Rilis GitHub belum tersedia di repositori APT. Coba lagi nanti.":
     "This GitHub release is not available in the APT repository yet. Try again later.",
   "Catatan rilis Debin tidak dapat dibuka.":
@@ -526,7 +564,15 @@ const backendErrors: Record<string, string> = {
 };
 
 export function translateBackendMessage(message: string, language: Language) {
-  if (language === "id") return message;
+  if (language === "id") {
+    if (backendErrorsId[message]) return backendErrorsId[message];
+    for (const [prefix, translatedPrefix] of backendErrorPrefixesId) {
+      if (message.startsWith(prefix)) {
+        return `${translatedPrefix}${message.slice(prefix.length)}`;
+      }
+    }
+    return message;
+  }
   if (backendErrors[message]) return backendErrors[message];
 
   const prefixes: Array<[string, string]> = [
@@ -550,3 +596,26 @@ export function translateBackendMessage(message: string, language: Language) {
 
   return message;
 }
+
+const backendErrorsId: Record<string, string> = {
+  "Choose an AppImage file inside your home folder.":
+    "Pilih file AppImage di dalam folder home Anda.",
+  "The AppImage path is not a regular file.": "Path AppImage bukan file biasa.",
+  "Make the AppImage executable before adding it to the applications menu.":
+    "Jadikan AppImage dapat dieksekusi sebelum menambahkannya ke menu aplikasi.",
+  "No embedded SquashFS filesystem was found in this AppImage.":
+    "Filesystem SquashFS tidak ditemukan di dalam AppImage ini.",
+  "AppImage paths cannot contain newline characters.":
+    "Path AppImage tidak boleh mengandung karakter baris baru.",
+  "Could not read the embedded AppImage filesystem.":
+    "Filesystem AppImage tertanam tidak dapat dibaca.",
+  "Embedded AppImage metadata is too large.":
+    "Metadata AppImage tertanam terlalu besar.",
+  "Unsupported embedded AppImage icon format.":
+    "Format ikon AppImage tertanam tidak didukung.",
+};
+
+const backendErrorPrefixesId: Array<[string, string]> = [
+  ["Could not open the AppImage: ", "Tidak dapat membuka AppImage: "],
+  ["Could not start unsquashfs: ", "unsquashfs tidak dapat dijalankan: "],
+];

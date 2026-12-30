@@ -25,6 +25,8 @@ pub struct DebMetadata {
     pub architecture_warning: Option<String>,
     pub maintainer: String,
     pub description: String,
+    pub repository_version: Option<String>,
+    pub repository_check_error: Option<String>,
     pub file_size_bytes: u64,
     pub source_file: String,
     pub sha256: String,
@@ -174,6 +176,15 @@ fn inspect_deb_metadata(path: &str) -> Result<DebMetadata, String> {
     });
 
     let installed_version = installed_version(&package)?;
+    let (repository_version, repository_check_error) = match apt_repository_candidate(&package) {
+        Ok(Some(candidate)) => match compare_debian_versions(&candidate, &version) {
+            Ok(Ordering::Greater) => (Some(candidate), None),
+            Ok(_) => (None, None),
+            Err(error) => (None, Some(error)),
+        },
+        Ok(None) => (None, None),
+        Err(error) => (None, Some(error)),
+    };
     let version_status = installed_version
         .as_deref()
         .map(|installed| compare_debian_versions(installed, &version))
@@ -193,6 +204,8 @@ fn inspect_deb_metadata(path: &str) -> Result<DebMetadata, String> {
         architecture_warning,
         maintainer,
         description,
+        repository_version,
+        repository_check_error,
         file_size_bytes: fs::metadata(&path)
             .map_err(|error| format!("Ukuran file .deb tidak dapat dibaca: {error}"))?
             .len(),
@@ -417,6 +430,55 @@ fn parse_debin_repo_candidate(policy: &str) -> Option<String> {
         .then(|| candidate.to_owned())
 }
 
+fn apt_repository_candidate(package: &str) -> Result<Option<String>, String> {
+    if !is_valid_package_name(package) {
+        return Err("Nama paket tidak valid.".to_owned());
+    }
+    let output = command_output("apt-cache", &[OsStr::new("policy"), OsStr::new(package)])?;
+    if !output.status.success() {
+        return Err(friendly_error(&output_text(&output), output.status.code()));
+    }
+    Ok(parse_apt_repository_candidate(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
+}
+
+fn parse_apt_repository_candidate(policy: &str) -> Option<String> {
+    let candidate = policy.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("Candidate:")
+            .map(str::trim)
+            .filter(|version| !version.is_empty() && *version != "(none)")
+    })?;
+
+    let mut in_version_table = false;
+    let mut candidate_has_repository_source = false;
+    let mut current_version = None;
+    for line in policy.lines() {
+        if line.trim() == "Version table:" {
+            in_version_table = true;
+            continue;
+        }
+        if !in_version_table {
+            continue;
+        }
+        if let Some(version) = apt_policy_version(line) {
+            if current_version == Some(candidate) && candidate_has_repository_source {
+                return Some(candidate.to_owned());
+            }
+            current_version = Some(version);
+            candidate_has_repository_source = false;
+        } else if current_version == Some(candidate)
+            && !line.contains("/var/lib/dpkg/status")
+            && line.split_whitespace().next().is_some()
+        {
+            candidate_has_repository_source = true;
+        }
+    }
+    (current_version == Some(candidate) && candidate_has_repository_source)
+        .then(|| candidate.to_owned())
+}
+
 fn apt_policy_version(line: &str) -> Option<&str> {
     let line = line.trim_start();
     let line = line.strip_prefix("***").unwrap_or(line).trim_start();
@@ -471,7 +533,7 @@ fn is_application_desktop_file(path: &Path) -> bool {
             || path.starts_with("/usr/local/share/applications"))
 }
 
-fn desktop_entry_name(contents: &str) -> Option<String> {
+pub(crate) fn desktop_entry_name(contents: &str) -> Option<String> {
     let mut in_desktop_entry = false;
     let mut is_application = false;
     let mut hidden = false;
@@ -687,6 +749,33 @@ pub async fn uninstall_package(
     .await
 }
 
+#[tauri::command]
+pub async fn repair_broken_packages(window: tauri::Window) -> Result<InstallResult, String> {
+    run_in_background(move || {
+        let configure = run_privileged_command(
+            window.clone(),
+            "dpkg",
+            &[OsStr::new("--configure"), OsStr::new("-a")],
+            "repair-configure",
+        )?;
+        if !configure.success {
+            return Ok(configure);
+        }
+
+        run_privileged_apt(
+            window,
+            &[
+                OsStr::new("--fix-broken"),
+                OsStr::new("install"),
+                OsStr::new("--no-remove"),
+                OsStr::new("-y"),
+            ],
+            "repair",
+        )
+    })
+    .await
+}
+
 async fn run_in_background(
     action: impl FnOnce() -> Result<InstallResult, String> + Send + 'static,
 ) -> Result<InstallResult, String> {
@@ -700,13 +789,25 @@ fn run_privileged_apt(
     arguments: &[&OsStr],
     operation: &str,
 ) -> Result<InstallResult, String> {
-    let mut child = Command::new("pkexec")
+    run_privileged_command(window, "apt-get", arguments, operation)
+}
+
+fn run_privileged_command(
+    window: tauri::Window,
+    program: &str,
+    arguments: &[&OsStr],
+    operation: &str,
+) -> Result<InstallResult, String> {
+    let mut command = Command::new("pkexec");
+    command
         .arg("env")
         .arg(format!("LC_ALL={LOCALE}"))
         .arg(format!("DEBIAN_FRONTEND={DEBIAN_FRONTEND}"))
-        .arg("apt-get")
-        .arg("-o")
-        .arg("APT::Status-Fd=1")
+        .arg(program);
+    if program == "apt-get" {
+        command.arg("-o").arg("APT::Status-Fd=1");
+    }
+    let mut child = command
         .args(arguments)
         .env("LC_ALL", LOCALE)
         .env("DEBIAN_FRONTEND", DEBIAN_FRONTEND)
@@ -752,6 +853,12 @@ fn run_privileged_apt(
                 "Pembaruan Debin berhasil, tetapi sebagian log tidak dapat dikirim ke jendela aplikasi."
             } else {
                 "Debin berhasil diperbarui. Tutup lalu buka kembali aplikasi agar versi baru digunakan."
+            }
+        } else if operation == "repair" || operation == "repair-configure" {
+            if event_error.is_some() {
+                "Perbaikan paket selesai, tetapi sebagian log tidak dapat dikirim ke jendela aplikasi."
+            } else {
+                "Perbaikan paket selesai."
             }
         } else if event_error.is_some() {
             "Instalasi berhasil, tetapi sebagian log tidak dapat dikirim ke jendela aplikasi."
@@ -1223,9 +1330,9 @@ mod tests {
     use super::{
         desktop_entry_name, friendly_error, is_application_desktop_file, is_valid_debian_version,
         is_valid_package_name, normalize_description, os_release_value, package_plans_match,
-        parse_apt_download_size, parse_apt_progress, parse_debin_repo_candidate,
-        parse_disk_space_change, parse_sha256sum_output, parse_simulated_change,
-        redact_diagnostic_paths, PackageAction, PackageChange,
+        parse_apt_download_size, parse_apt_progress, parse_apt_repository_candidate,
+        parse_debin_repo_candidate, parse_disk_space_change, parse_sha256sum_output,
+        parse_simulated_change, redact_diagnostic_paths, PackageAction, PackageChange,
     };
 
     #[test]
@@ -1426,6 +1533,36 @@ mod tests {
         assert_eq!(parse_debin_repo_candidate(stale_repository), None);
         assert_eq!(
             parse_debin_repo_candidate("debin:\n  Candidate: (none)\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn selects_newer_candidates_only_when_they_are_available_from_apt_repositories() {
+        let policy = concat!(
+            "example:\n",
+            "  Installed: (none)\n",
+            "  Candidate: 2.0\n",
+            "  Version table:\n",
+            "     2.0 500\n",
+            "        500 https://packages.example.invalid stable/main amd64 Packages\n",
+        );
+        assert_eq!(
+            parse_apt_repository_candidate(policy).as_deref(),
+            Some("2.0")
+        );
+
+        let installed_only = concat!(
+            "example:\n",
+            "  Installed: 2.0\n",
+            "  Candidate: 2.0\n",
+            "  Version table:\n",
+            " *** 2.0 100\n",
+            "        100 /var/lib/dpkg/status\n",
+        );
+        assert_eq!(parse_apt_repository_candidate(installed_only), None);
+        assert_eq!(
+            parse_apt_repository_candidate("example:\n  Candidate: (none)\n"),
             None
         );
     }

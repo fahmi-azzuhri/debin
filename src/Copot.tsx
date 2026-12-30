@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { save } from "@tauri-apps/plugin-dialog";
 import en from "./i18n/en.json";
 import id from "./i18n/id.json";
-import type { Language } from "./i18n";
+import { translateBackendMessage, type Language } from "./i18n";
 
 type Source = "apt" | "flatpak" | "appimage";
 interface InstalledApp {
@@ -91,6 +91,7 @@ export default function Copot({
   const [historyLog, setHistoryLog] = useState("");
   const [exportingReport, setExportingReport] = useState(false);
   const [warning, setWarning] = useState("");
+  const [integrating, setIntegrating] = useState<string | null>(null);
 
   async function refresh() {
     setLoading(true);
@@ -288,6 +289,21 @@ export default function Copot({
     }
   }
 
+  async function integrateAppImage(app: InstalledApp) {
+    if (!app.executablePath) return;
+    setIntegrating(app.id);
+    setWarning("");
+    try {
+      await invoke<string>("integrate_appimage", { path: app.executablePath });
+      await refresh();
+      setWarning(t.addedToMenu);
+    } catch (error) {
+      setWarning(translateBackendMessage(String(error), language));
+    } finally {
+      setIntegrating(null);
+    }
+  }
+
   return (
     <section className="copot-shell" aria-labelledby="copot-title">
       <header className="topbar">
@@ -309,7 +325,7 @@ export default function Copot({
         <label className="system-toggle"><input type="checkbox" disabled={executing} checked={showSystem} onChange={(event) => setShowSystem(event.target.checked)} />{t.showSystem}</label>
       </section>
 
-      {warning && <div className="warning">{warning}</div>}
+      {warning && <div aria-live="polite" className="warning" role="status">{warning}</div>}
       {loading ? <div className="loading"><span className="spinner" />{t.loading}</div> : (
         <div className="table-wrap">
           <table>
@@ -323,6 +339,15 @@ export default function Copot({
                   <td>{formatSize(app.sizeBytes)}</td>
                   <td><div className="row-actions">
                     {(app.desktopFile || app.executablePath) && <button className="icon-button" title={t.openLocation} onClick={() => void invoke("open_location", { path: app.desktopFile || app.executablePath })}>↗</button>}
+                    {app.source === "appimage" && !app.desktopFile && (
+                      <button
+                        className="button-secondary"
+                        disabled={integrating !== null}
+                        onClick={() => void integrateAppImage(app)}
+                      >
+                        {integrating === app.id ? "…" : t.addToMenu}
+                      </button>
+                    )}
                     <button className="button-danger" disabled={app.isProtected} title={app.isProtected ? t.protected : undefined} onClick={() => void openAppModal(app)}>{t.uninstall}</button>
                   </div></td>
                 </tr>

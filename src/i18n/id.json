@@ -18,6 +18,8 @@
   "size": "Ukuran",
   "actions": "Tindakan",
   "openLocation": "Buka Lokasi",
+  "addToMenu": "Tambahkan ke Menu Aplikasi",
+  "addedToMenu": "AppImage ditambahkan ke menu aplikasi.",
   "uninstall": "Copot",
   "protected": "Paket sistem yang dilindungi",
   "standard": "Standar",

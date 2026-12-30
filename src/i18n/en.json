@@ -18,6 +18,8 @@
   "size": "Size",
   "actions": "Actions",
   "openLocation": "Open Location",
+  "addToMenu": "Add to Applications Menu",
+  "addedToMenu": "AppImage added to the applications menu.",
   "uninstall": "Uninstall",
   "protected": "Protected system package",
   "standard": "Standard",

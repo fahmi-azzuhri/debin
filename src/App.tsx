@@ -20,7 +20,7 @@ import {
 import Copot from "./Copot";
 
 type Step = 1 | 2 | 3 | 4;
-type Operation = "install" | "remove" | "update";
+type Operation = "install" | "remove" | "update" | "repair";
 
 interface DebinUpdateInfo {
   current_version: string;
@@ -45,6 +45,8 @@ interface DebMetadata {
   architecture_warning: string | null;
   maintainer: string;
   description: string;
+  repository_version: string | null;
+  repository_check_error: string | null;
   file_size_bytes: number;
   source_file: string;
   sha256: string;
@@ -144,6 +146,8 @@ function App() {
   const [updateCheckBusy, setUpdateCheckBusy] = useState(false);
   const [updateCheckError, setUpdateCheckError] = useState("");
   const autoUpdateCheckStarted = useRef(false);
+  const [dropNotice, setDropNotice] = useState("");
+  const [dropError, setDropError] = useState("");
 
   useEffect(() => {
     document.documentElement.lang = language;
@@ -157,6 +161,8 @@ function App() {
     }
     setBusy(true);
     setError("");
+    setDropNotice("");
+    setDropError("");
     setPlanNotice("");
     setMetadata(null);
     setPackages([]);
@@ -200,9 +206,22 @@ function App() {
 
     let unlistenDrop: (() => void) | undefined;
     void listen<{ paths: string[] }>("tauri://drag-drop", (event) => {
-      const debPaths = event.payload.paths.filter((path) => path.toLowerCase().endsWith(".deb"));
+      const debPaths = event.payload.paths.filter((path) =>
+        path.toLowerCase().endsWith(".deb"),
+      );
+      const appImagePaths = event.payload.paths.filter((path) =>
+        path.toLowerCase().endsWith(".appimage"),
+      );
       if (debPaths.length > 0) {
         void loadDebs(debPaths);
+      }
+      if (appImagePaths.length > 0) {
+        for (const path of appImagePaths) {
+          void integrateAppImage(path);
+        }
+      }
+      if (debPaths.length === 0 && appImagePaths.length === 0) {
+        setDropError(copy[language].unsupportedDrop);
       }
     })
       .then((unlisten) => {
@@ -222,7 +241,7 @@ function App() {
       mounted = false;
       unlistenDrop?.();
     };
-  }, [loadDebs]);
+  }, [language, loadDebs]);
 
   useEffect(() => {
     if (startup || autoUpdateCheckStarted.current) return;
@@ -244,6 +263,18 @@ function App() {
       }
     } catch (cause) {
       setError(errorMessage(cause));
+    }
+  }
+
+  async function integrateAppImage(path: string) {
+    setError("");
+    setDropNotice("");
+    setDropError("");
+    try {
+      await invoke<string>("integrate_appimage", { path });
+      setDropNotice(t.appImageAdded);
+    } catch (cause) {
+      setDropError(errorMessage(cause));
     }
   }
 
@@ -440,10 +471,14 @@ function App() {
           packageName: packageToRemove.package,
         });
       } else {
-        if (!expectedUpdateVersion) throw new Error(t.unknownError);
-        installResult = await invoke<InstallResult>("update_debin", {
-          expectedVersion: expectedUpdateVersion,
-        });
+        if (action === "update") {
+          if (!expectedUpdateVersion) throw new Error(t.unknownError);
+          installResult = await invoke<InstallResult>("update_debin", {
+            expectedVersion: expectedUpdateVersion,
+          });
+        } else {
+          installResult = await invoke<InstallResult>("repair_broken_packages");
+        }
       }
       setResult(installResult);
       if (action === "update" && installResult.success && expectedUpdateVersion) {
@@ -472,11 +507,15 @@ function App() {
         package:
           action === "update"
             ? "debin"
-            : packages.map((item) => item.package).join(", "),
+            : action === "repair"
+              ? "system packages"
+              : packages.map((item) => item.package).join(", "),
         version:
           action === "update"
             ? `${updateInfo?.current_version ?? "?"} → ${expectedUpdateVersion}`
-            : packages.map((item) => item.version).join(", "),
+            : action === "repair"
+              ? ""
+              : packages.map((item) => item.version).join(", "),
         success: installResult.success,
         operation: action,
         timestamp: new Date().toISOString(),
@@ -501,11 +540,15 @@ function App() {
         package:
           action === "update"
             ? "debin"
-            : packages.map((item) => item.package).join(", "),
+            : action === "repair"
+              ? "system packages"
+              : packages.map((item) => item.package).join(", "),
         version:
           action === "update"
             ? `${updateInfo?.current_version ?? "?"} → ${expectedUpdateVersion}`
-            : packages.map((item) => item.version).join(", "),
+            : action === "repair"
+              ? ""
+              : packages.map((item) => item.version).join(", "),
         success: false,
         operation: action,
         timestamp: new Date().toISOString(),
@@ -654,6 +697,16 @@ function App() {
               </button>
               {activeView === "installer" && (
                 <button
+                  className="text-xs font-medium text-slate-500 hover:text-slate-800 disabled:opacity-50 dark:text-slate-400 dark:hover:text-slate-200"
+                  disabled={busy || startup}
+                  onClick={() => void runPackageAction("repair")}
+                  type="button"
+                >
+                  {t.repairPackages}
+                </button>
+              )}
+              {activeView === "installer" && (
+                <button
                   aria-busy={updateCheckBusy}
                   className="text-xs font-medium text-slate-500 hover:text-slate-800 disabled:opacity-50 dark:text-slate-400 dark:hover:text-slate-200"
                   disabled={busy || startup || updateCheckBusy}
@@ -712,6 +765,16 @@ function App() {
             />
           ) : (
             <>
+          {dropNotice && (
+            <p aria-live="polite" className="mb-4 text-sm text-emerald-700 dark:text-emerald-300" role="status">
+              {dropNotice}
+            </p>
+          )}
+          {dropError && (
+            <Alert className="mb-4">
+              {translateBackendMessage(dropError, language)}
+            </Alert>
+          )}
           {updateCheckError && (
             <Alert className="mb-5">
               {translateBackendMessage(updateCheckError, language)}
@@ -772,7 +835,8 @@ function App() {
                       <div className="min-w-0">
                         <p className="break-all font-medium">{entry.package}</p>
                         <p className="mt-1 text-slate-500 dark:text-slate-400">
-                          {entry.version} · {formatHistoryDate(entry.timestamp, language)}
+                          {entry.version && `${entry.version} · `}
+                          {formatHistoryDate(entry.timestamp, language)}
                         </p>
                       </div>
                       <span className={entry.success ? "shrink-0 text-emerald-600 dark:text-emerald-400" : "shrink-0 text-rose-600 dark:text-rose-400"}>
@@ -780,9 +844,11 @@ function App() {
                           ? t.historyRemoved
                           : entry.operation === "update"
                             ? t.historyUpdated
-                            : entry.success
-                              ? t.historySucceeded
-                              : t.historyFailed}
+                            : entry.operation === "repair"
+                              ? t.historyRepaired
+                              : entry.success
+                                ? t.historySucceeded
+                                : t.historyFailed}
                       </span>
                     </div>
                     <button
@@ -913,6 +979,8 @@ function App() {
                       } else {
                         void checkDebinUpdates();
                       }
+                    } else if (operation === "repair") {
+                      void runPackageAction("repair");
                     } else {
                       void runPackageAction("remove");
                     }
@@ -1209,9 +1277,32 @@ function PackageInfo({
   const { language, t } = useContext(UiContext);
   const installed = metadata.installed_version !== null;
   const compatible = packages.every((item) => item.arch_compatible);
-
   return (
     <div className="space-y-6">
+      {packages.map((item) =>
+        item.repository_version ? (
+          <div
+            className="flex gap-3 border-l-2 border-blue-500 bg-blue-50 px-4 py-3 text-sm leading-5 text-blue-950 dark:bg-blue-950/30 dark:text-blue-200"
+            key={item.package}
+            role="status"
+          >
+            <span>
+              {t.repositoryVersionAvailable(item.package, item.repository_version)}
+            </span>
+          </div>
+        ) : null,
+      )}
+      {packages.map((item) =>
+        item.repository_check_error ? (
+          <div
+            className="border-l-2 border-amber-500 bg-amber-50 px-4 py-3 text-sm leading-5 text-amber-950 dark:bg-amber-950/30 dark:text-amber-200"
+            key={`${item.package}-repository-check`}
+            role="status"
+          >
+            {t.repositoryCheckFailed(item.repository_check_error)}
+          </div>
+        ) : null,
+      )}
       {packages.length > 1 && (
         <div className="border-y border-slate-200 py-4 dark:border-slate-700">
           <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
@@ -1659,11 +1750,15 @@ function Finished({
                 ? t.successRemove
                 : operation === "update"
                   ? t.successUpdate
+                  : operation === "repair"
+                    ? t.successRepair
                   : t.successInstall
               : operation === "remove"
                 ? t.failedRemove
                 : operation === "update"
                   ? t.failedUpdate
+                  : operation === "repair"
+                    ? t.failedRepair
                   : t.failedInstall}
         </h2>
           <p
@@ -1866,7 +1961,8 @@ function stepTitle(
   if (step === 2) return t.reviewDependencies;
   if (step === 3) {
     if (operation === "remove") return t.removing;
-    return operation === "update" ? t.updating : t.installing;
+    if (operation === "update") return t.updating;
+    return operation === "repair" ? t.repairingPackages : t.installing;
   }
   if (result?.success) return t.done;
   return t.needsAttention;
